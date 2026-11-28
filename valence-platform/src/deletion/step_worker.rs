@@ -7,7 +7,7 @@
 use super::run_service::DeletionService;
 use crate::{
     ValenceDeletionError, ValenceDeletionStep, ValenceDeletionStepAction,
-    ValenceDeletionStepMutable, ValenceDeletionStepStatus,
+    ValenceDeletionStepFailureKind, ValenceDeletionStepMutable, ValenceDeletionStepStatus,
 };
 use anyhow::{anyhow, Context};
 use chrono::Utc;
@@ -139,6 +139,7 @@ pub async fn run_valence_deletion_step_worker(
             )
             .set_status(ValenceDeletionStepStatus::Failed)
             .and_then(|b| b.set_error_message(msg))
+            .and_then(|b| b.set_failure_kind(ValenceDeletionStepFailureKind::BackendError))
             .and_then(|b| b.set_completed_at(Utc::now()))
             .map_err(|e2| anyhow!("{}", e2))?
             .commit()
@@ -150,11 +151,11 @@ pub async fn run_valence_deletion_step_worker(
     };
 
     // Physical apply under the deleting user (Delete privacy / deletion-scoped clears).
-    let apply_result = apply_deletion_node(&node, &requester)
-        .await
-        .map_err(|e| anyhow!("{}", e));
-
-    if let Err(e) = apply_result {
+    if let Err(e) = apply_deletion_node(&node, &requester).await {
+        let failure_kind = match e {
+            valence::Error::Privacy(_) => ValenceDeletionStepFailureKind::PrivacyDeny,
+            _ => ValenceDeletionStepFailureKind::BackendError,
+        };
         let msg = e.to_string();
         let err = ValenceDeletionError::new(
             run_id.clone(),
@@ -174,6 +175,7 @@ pub async fn run_valence_deletion_step_worker(
         )
         .set_status(ValenceDeletionStepStatus::Failed)
         .and_then(|b| b.set_error_message(msg))
+        .and_then(|b| b.set_failure_kind(failure_kind))
         .and_then(|b| b.set_completed_at(Utc::now()))
         .map_err(|e2| anyhow!("{}", e2))?
         .commit()

@@ -13,7 +13,9 @@
 //! exists.
 //!
 //! **Prerequisites:** Chronon coordinator backend; default jobs include manual
-//! `valence-deletion-orchestrator` and cron `valence-deletion-sweep-queued` (`*/10 * * * * *`).
+//! `valence-deletion-orchestrator`, manual `valence-deletion-retry` (runs the steps
+//! [`run_service::DeletionService::retry_failed_steps`] re-queues) and cron
+//! `valence-deletion-sweep-queued` (`*/10 * * * * *`).
 //!
 //! ```rust,no_run
 //! use std::sync::Arc;

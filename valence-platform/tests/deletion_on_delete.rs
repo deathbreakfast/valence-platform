@@ -22,7 +22,7 @@ use valence::{
 };
 use valence::{DatabaseEvaluator, QueryCore};
 use valence_platform::deletion::orchestrator::run_valence_deletion_orchestrator_inline_steps;
-use valence_platform::deletion::run_service::DeletionService;
+use valence_platform::deletion::run_service::{DeletionFailureKind, DeletionService};
 
 static CHILD_SE_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// Serializes tests that reset/assert [`CHILD_SE_CALLS`] (parallel runs otherwise race).
@@ -330,6 +330,18 @@ async fn tm_v3_restrict_aborts_without_side_effect() {
         .unwrap()
         .unwrap();
     assert_eq!(run.get("status").and_then(|s| s.as_str()), Some("failed"));
+    assert_eq!(run["failure_kind"], "restrict_violation", "{run}");
+    assert_eq!(run["failure_table"], "tm_v3_restrict_child", "{run}");
+    let failure = DeletionService::deletion_run_failure(&run_id, &boot)
+        .await
+        .unwrap()
+        .expect("a Restrict failure is explained");
+    assert_eq!(failure.failure_kind, DeletionFailureKind::RestrictViolation);
+    assert_eq!(failure.table, "tm_v3_restrict_child");
+    assert_eq!(
+        failure.message,
+        "1 record(s) in tm_v3_restrict_child.parent_id still point here through kids"
+    );
     assert!(
         QueryCore::get_record_json("tm_v3_restrict_child", "rc1", &boot, valence::use_!(r"**Test:** Fixture row load for `deletion_on_delete` so the suite can assert on_delete cascade, set-null, and restrict outcomes. CI and developers running the suite only."))
             .await

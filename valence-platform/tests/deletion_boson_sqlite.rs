@@ -24,11 +24,17 @@ use valence::schema_api::{
 };
 use valence::{
     register_backend_logical_names, router_key, Actor, DatabaseBackend, DatabaseEvaluator,
-    DatabaseRouter, QueryCore, RegisterBackendLogicalNamesOptions, SqliteBackend, StringPredicate,
-    Valence, ValenceFactory, SQLITE_ENGINE_ID,
+    DatabaseRouter, Model, QueryCore, RegisterBackendLogicalNamesOptions, SqliteBackend,
+    StringPredicate, Valence, ValenceFactory, SQLITE_ENGINE_ID,
 };
-use valence_platform::deletion::orchestrator::run_valence_deletion_orchestrator;
+use valence_platform::deletion::orchestrator::{
+    run_valence_deletion_orchestrator, run_valence_deletion_retry,
+};
 use valence_platform::deletion::run_service::DeletionService;
+use valence_platform::{
+    ValenceDeletionStep, ValenceDeletionStepAction, ValenceDeletionStepFailureKind,
+    ValenceDeletionStepStatus,
+};
 
 /// Boson's default runtime is process-wide, so the tests in this file take turns.
 static BOSON_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -307,4 +313,129 @@ async fn cancelled_boson_deletion_skips_queued_steps_on_sqlite_sad() {
     assert!(statuses.iter().all(|s| s == "skipped"), "{statuses:?}");
     assert!(row_exists(&boot, "bq_root", "r2").await);
     assert!(row_exists(&boot, "bq_leaf", "r2-m0-l1").await);
+}
+
+/// A failed `cascade_delete` step row, as a first attempt that failed would leave it.
+async fn seed_failed_step(boot: &Valence, run_id: &str, table: &str, record_id: &str, depth: i64) {
+    let row = ValenceDeletionStep::new(
+        run_id.to_string(),
+        table.to_string(),
+        record_id.to_string(),
+        ValenceDeletionStepAction::CascadeDelete,
+        None,
+        None,
+        ValenceDeletionStepStatus::Failed,
+        depth,
+        "kids".to_string(),
+        "bq_root".to_string(),
+        Some("Database error: database is locked".to_string()),
+        Some(ValenceDeletionStepFailureKind::BackendError),
+        None,
+        None,
+    )
+    .unwrap();
+    ValenceDeletionStep::upsert(
+        &uuid::Uuid::new_v4().to_string(),
+        row,
+        boot,
+        valence::use_!(r"**Test:** Fixture failed deletion step for `deletion_boson_sqlite` so the suite can retry it through Boson. CI and developers running the suite only."),
+    )
+    .await
+    .unwrap();
+}
+
+/// A failed run over `root`'s tree (one middle, two leaves) whose four steps all failed.
+async fn seed_failed_run(boot: &Valence, root: &str) -> String {
+    seed_tree(boot, root, 1, 2).await;
+    let run_id = DeletionService::create_run("bq_root", root, deleter(), boot)
+        .await
+        .expect("create run");
+    let mid = format!("{root}-m0");
+    seed_failed_step(boot, &run_id, "bq_root", root, 0).await;
+    seed_failed_step(boot, &run_id, "bq_mid", &mid, 1).await;
+    seed_failed_step(boot, &run_id, "bq_leaf", &format!("{mid}-l0"), 2).await;
+    seed_failed_step(boot, &run_id, "bq_leaf", &format!("{mid}-l1"), 2).await;
+    DeletionService::merge_run(
+        &run_id,
+        json!({"status": "failed", "total_steps": 4, "failed_steps": 4}),
+        boot,
+    )
+    .await
+    .unwrap();
+    run_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boson_retry_runs_requeued_steps_wave_by_wave_happy() {
+    let _turn = BOSON_LOCK.lock().await;
+    let boot = sqlite_boot().await;
+    let manual = install_boson(&boot);
+    let run_id = seed_failed_run(&boot, "r3").await;
+
+    let requeued = DeletionService::requeue_failed_steps(&run_id, deleter(), &boot)
+        .await
+        .expect("requeue a failed run");
+    assert_eq!(requeued, 4);
+    let run = DeletionService::get_run_json(&run_id, &boot)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run["status"], "processing", "requeue alone runs nothing");
+
+    let retry = tokio::spawn(run_valence_deletion_retry(boot.clone(), run_id.clone()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !retry.is_finished() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retry never finished"
+        );
+        if !manual.try_run_next().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    retry.await.unwrap().expect("retry finishes on SQLite");
+
+    let run = DeletionService::get_run_json(&run_id, &boot)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run["status"], "completed", "run: {run}");
+    assert_eq!(run["failed_steps"].as_i64(), Some(0));
+    assert_eq!(run["completed_steps"].as_i64(), Some(4));
+    let statuses = step_statuses(&boot, &run_id).await;
+    assert!(statuses.iter().all(|s| s == "completed"), "{statuses:?}");
+    assert!(!row_exists(&boot, "bq_root", "r3").await);
+    assert!(!row_exists(&boot, "bq_mid", "r3-m0").await);
+    assert!(!row_exists(&boot, "bq_leaf", "r3-m0-l1").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_boson_retry_skips_requeued_steps_sad() {
+    let _turn = BOSON_LOCK.lock().await;
+    let boot = sqlite_boot().await;
+    let manual = install_boson(&boot);
+    let run_id = seed_failed_run(&boot, "r4").await;
+    DeletionService::requeue_failed_steps(&run_id, deleter(), &boot)
+        .await
+        .expect("requeue a failed run");
+
+    let retry = tokio::spawn(run_valence_deletion_retry(boot.clone(), run_id.clone()));
+    // Cancel before any job runs. The retry skips whatever it hasn't enqueued, and jobs
+    // already on the queue see the cancel and skip themselves.
+    DeletionService::cancel_run(&run_id, deleter(), None, &boot)
+        .await
+        .expect("cancel a processing run");
+    retry.await.unwrap().expect("a cancelled retry returns Ok");
+    while manual.try_run_next().await {}
+
+    let run = DeletionService::get_run_json(&run_id, &boot)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run["status"], "cancelled");
+    let statuses = step_statuses(&boot, &run_id).await;
+    assert_eq!(statuses.len(), 4);
+    assert!(statuses.iter().all(|s| s == "skipped"), "{statuses:?}");
+    assert!(row_exists(&boot, "bq_root", "r4").await);
+    assert!(row_exists(&boot, "bq_leaf", "r4-m0-l0").await);
 }
