@@ -6,9 +6,16 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::step_worker::run_valence_deletion_step_worker;
-use crate::{ValenceDeletionStep, ValenceDeletionStepAction, ValenceDeletionStepStatus};
+use super::dispatch::{
+    is_deletion_chronon_registered, run_deletion_retry_now_for_registered_backend,
+};
+use super::orchestrator::run_valence_deletion_retry_inline_steps;
+use crate::{
+    ValenceDeletionStep, ValenceDeletionStepAction, ValenceDeletionStepFailureKind,
+    ValenceDeletionStepStatus,
+};
 use valence::__internal::CompiledQuery;
+use valence::deletion::dag::RestrictViolation;
 use valence::Actor;
 use valence::Valence;
 use valence::{DateTimePredicate, QueryCore, SortDirection, StringPredicate};
@@ -91,6 +98,38 @@ pub enum DeletionFailureKind {
     PrivacyDeny,
 }
 
+impl DeletionFailureKind {
+    /// `"restrict_violation"`, `"backend_error"` or `"privacy_deny"`, as stored in a run's or
+    /// step's `failure_kind`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RestrictViolation => "restrict_violation",
+            Self::BackendError => "backend_error",
+            Self::PrivacyDeny => "privacy_deny",
+        }
+    }
+
+    /// Parse a stored `failure_kind`; `None` for any other text.
+    #[must_use]
+    pub fn from_stored(stored: &str) -> Option<Self> {
+        match stored {
+            "restrict_violation" => Some(Self::RestrictViolation),
+            "backend_error" => Some(Self::BackendError),
+            "privacy_deny" => Some(Self::PrivacyDeny),
+            _ => None,
+        }
+    }
+
+    const fn from_step(kind: &ValenceDeletionStepFailureKind) -> Self {
+        match kind {
+            ValenceDeletionStepFailureKind::RestrictViolation => Self::RestrictViolation,
+            ValenceDeletionStepFailureKind::BackendError => Self::BackendError,
+            ValenceDeletionStepFailureKind::PrivacyDeny => Self::PrivacyDeny,
+        }
+    }
+}
+
 /// The failure behind a failed run, from [`DeletionService::deletion_run_failure`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletionRunFailure {
@@ -102,7 +141,45 @@ pub struct DeletionRunFailure {
     pub message: String,
 }
 
-/// A `RestrictViolation` read back from the run's stored `error_message`.
+/// One Restrict violation as the failure message states it.
+fn describe_restrict_violation(
+    count: impl std::fmt::Display,
+    table: &str,
+    field: &str,
+    connection: &str,
+) -> String {
+    format!("{count} record(s) in {table}.{field} still point here through {connection}")
+}
+
+/// The run patch the orchestrator merges when Restrict violations stop a run before any step
+/// exists: `status = failed` plus the typed `failure_kind`, `failure_table` (the first
+/// blocking table) and `failure_message` that [`DeletionService::deletion_run_failure`] reads.
+/// `error_message` keeps the violations' Debug text for older readers.
+pub(crate) fn restrict_failure_patch(violations: &[RestrictViolation]) -> Value {
+    let message = violations
+        .iter()
+        .map(|r| {
+            describe_restrict_violation(
+                r.blocking_record_count,
+                &r.blocking_table,
+                &r.blocking_field,
+                &r.connection_name,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    json!({
+        "status": "failed",
+        "error_message": format!("{violations:?}"),
+        "failure_kind": DeletionFailureKind::RestrictViolation.as_str(),
+        "failure_table": violations.first().map(|r| r.blocking_table.clone()),
+        "failure_message": message,
+        "completed_at": Utc::now(),
+    })
+}
+
+/// A `RestrictViolation` read back from a run's `error_message`, for runs that failed before
+/// `failure_kind` was stored.
 struct StoredRestrictViolation {
     table: String,
     field: String,
@@ -191,7 +268,7 @@ fn run_status(run: &Value) -> &str {
 }
 
 /// Plan order of a step: deepest first, then remove_edge, set_null, cascade_delete.
-fn step_plan_order(step: &ValenceDeletionStep) -> (std::cmp::Reverse<i64>, u8) {
+pub(crate) fn step_plan_order(step: &ValenceDeletionStep) -> (std::cmp::Reverse<i64>, u8) {
     let wave = match step.action() {
         ValenceDeletionStepAction::RemoveEdge => 0,
         ValenceDeletionStepAction::SetNull => 1,
@@ -200,7 +277,7 @@ fn step_plan_order(step: &ValenceDeletionStep) -> (std::cmp::Reverse<i64>, u8) {
     (std::cmp::Reverse(*step.depth()), wave)
 }
 
-fn bare_step_id(step: &ValenceDeletionStep) -> Result<String> {
+pub(crate) fn bare_step_id(step: &ValenceDeletionStep) -> Result<String> {
     step.id()
         .map(|rid| rid.id().to_string())
         .ok_or_else(|| Error::Internal("deletion step row has no id".to_string()))
@@ -540,7 +617,7 @@ impl DeletionService {
     }
 
     /// Every `valence_deletion_step` row of `run_id`, optionally only those in `status`.
-    async fn list_run_steps(
+    pub(crate) async fn list_run_steps(
         run_id: &str,
         status: Option<ValenceDeletionStepStatus>,
         sys: &Valence,
@@ -635,8 +712,11 @@ impl DeletionService {
     /// with record values and ids removed (at most 200 characters).
     ///
     /// A Restrict violation fails the run before any step exists, so it is read from the
-    /// run row; otherwise the first failed step in plan order decides. Returns `None` for a
-    /// run that isn't `failed`, or one that failed with no step or Restrict detail stored.
+    /// run row's stored `failure_kind`, `failure_table` and `failure_message`; otherwise the
+    /// first failed step in plan order and its stored `failure_kind` decide. Rows written
+    /// before `failure_kind` was stored are classified from their error text. Returns `None`
+    /// for a run that isn't `failed`, or one that failed with no step or Restrict detail
+    /// stored.
     ///
     /// # Errors
     ///
@@ -652,20 +732,37 @@ impl DeletionService {
         if run_status(&run) != "failed" {
             return Ok(None);
         }
+        let stored_kind = run
+            .get("failure_kind")
+            .and_then(Value::as_str)
+            .and_then(DeletionFailureKind::from_stored);
+        if stored_kind == Some(DeletionFailureKind::RestrictViolation) {
+            let field = |key: &str| {
+                run.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            return Ok(Some(DeletionRunFailure {
+                table: field("failure_table"),
+                failure_kind: DeletionFailureKind::RestrictViolation,
+                message: cap_chars(&field("failure_message")),
+            }));
+        }
         let run_error = run
             .get("error_message")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let violations = parse_restrict_violations(run_error);
+        // Legacy rows: no stored kind, so read the violations back from the Debug text.
+        let violations = if stored_kind.is_none() {
+            parse_restrict_violations(run_error)
+        } else {
+            Vec::new()
+        };
         if let Some(first) = violations.first() {
             let message = violations
                 .iter()
-                .map(|r| {
-                    format!(
-                        "{} record(s) in {}.{} still point here through {}",
-                        r.count, r.table, r.field, r.connection
-                    )
-                })
+                .map(|r| describe_restrict_violation(&r.count, &r.table, &r.field, &r.connection))
                 .collect::<Vec<_>>()
                 .join("; ");
             return Ok(Some(DeletionRunFailure {
@@ -681,10 +778,13 @@ impl DeletionService {
             return Ok(None);
         };
         let raw = step.error_message().map_or("", String::as_str);
-        let failure_kind = if raw.starts_with("Privacy policy violation:") {
-            DeletionFailureKind::PrivacyDeny
-        } else {
-            DeletionFailureKind::BackendError
+        let failure_kind = match step.failure_kind() {
+            Some(kind) => DeletionFailureKind::from_step(kind),
+            // Legacy rows written before `failure_kind` was stored.
+            None if raw.starts_with("Privacy policy violation:") => {
+                DeletionFailureKind::PrivacyDeny
+            }
+            None => DeletionFailureKind::BackendError,
         };
         Ok(Some(DeletionRunFailure {
             table: step.record_table().clone(),
@@ -695,11 +795,47 @@ impl DeletionService {
 
     /// Run the failed steps of a failed run again, and return how many were re-queued.
     ///
-    /// Each failed step goes back to `queued` (its error cleared), `failed_steps` drops by
-    /// that count and the run returns to `processing` with `retried_by` (`by` as an actor
-    /// JSON string) and `retried_at`. The steps then run in plan order, in this call,
-    /// under the run's requester like the first attempt, and the run ends `completed`, or
-    /// `failed` again if any step still fails. A cancel while they run stops the rest.
+    /// [`requeue_failed_steps`](Self::requeue_failed_steps) puts the failed steps back in the
+    /// queue, then the steps run wave by wave in plan order under the run's requester, like
+    /// the first attempt. The run ends `completed`, or `failed` again if any step still
+    /// fails. A cancel while they run skips the rest.
+    ///
+    /// On a host that called [`register_deletion_dispatch`](super::dispatch::register_deletion_dispatch),
+    /// this starts the Chronon job `valence-deletion-retry` (which enqueues each wave to Boson)
+    /// and returns at once, with the run still `processing`. Without Chronon, or when the job
+    /// can't be started, the steps run in this call and the run is finished when it returns.
+    ///
+    /// This doesn't check permissions: the caller checks the actor may retry before calling.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`requeue_failed_steps`](Self::requeue_failed_steps), and step-worker
+    /// errors when the steps run in this call.
+    pub async fn retry_failed_steps(run_id: &str, by: Value, v: &Valence) -> Result<u64> {
+        let requeued = Self::requeue_failed_steps(run_id, by, v).await?;
+        if is_deletion_chronon_registered() {
+            match run_deletion_retry_now_for_registered_backend(run_id).await {
+                Ok(()) => return Ok(requeued),
+                Err(e) => log::warn!(
+                    target: "valence_deletion",
+                    "deletion run {run_id}: retry job did not start ({e}); running the steps inline"
+                ),
+            }
+        }
+        run_valence_deletion_retry_inline_steps(v.clone(), run_id.to_string())
+            .await
+            .map_err(|e| Error::Internal(format!("deletion step retry failed: {e}")))?;
+        Ok(requeued)
+    }
+
+    /// Put the failed steps of a failed run back in the queue, and return how many there were.
+    ///
+    /// Each failed step goes back to `queued` (its error and `failure_kind` cleared),
+    /// `failed_steps` drops by that count and the run returns to `processing` with
+    /// `retried_by` (`by` as an actor JSON string) and `retried_at`. Nothing runs the steps:
+    /// [`retry_failed_steps`](Self::retry_failed_steps) does both, and hosts that drive the
+    /// steps themselves call
+    /// [`run_valence_deletion_retry`](super::orchestrator::run_valence_deletion_retry) next.
     ///
     /// This doesn't check permissions: the caller checks the actor may retry before calling.
     ///
@@ -707,8 +843,8 @@ impl DeletionService {
     ///
     /// [`Error::NotFound`] for an unknown run, [`Error::Validation`] when the run isn't
     /// `failed` or has no failed steps (a Restrict failure never created any), and backend
-    /// or step-worker errors.
-    pub async fn retry_failed_steps(run_id: &str, by: Value, v: &Valence) -> Result<u64> {
+    /// errors.
+    pub async fn requeue_failed_steps(run_id: &str, by: Value, v: &Valence) -> Result<u64> {
         let sys = system_valence(v);
         let run = Self::get_run_json(run_id, &sys)
             .await?
@@ -719,30 +855,28 @@ impl DeletionService {
                 "deletion run {run_id} is {status}; only failed runs can be retried"
             )));
         }
-        let mut failed =
+        let failed =
             Self::list_run_steps(run_id, Some(ValenceDeletionStepStatus::Failed), &sys).await?;
         if failed.is_empty() {
             return Err(Error::Validation(format!(
                 "deletion run {run_id} has no failed steps to retry"
             )));
         }
-        failed.sort_by_key(step_plan_order);
 
-        let mut step_ids = Vec::with_capacity(failed.len());
+        let requeued = failed.len() as u64;
         for step in failed {
-            step_ids.push(bare_step_id(&step)?);
             step.get_mutable(
                 &sys,
                 valence::use_!(r"In **Valence platform iter and deletion**, we **load the deletion step as a mutable builder** so a failed step can be queued again for a retry. The same actors who can run **Valence platform iter and deletion** use the updated values."),
             )
             .set_status(ValenceDeletionStepStatus::Queued)?
             .clear_error_message()
+            .clear_failure_kind()
             .clear_started_at()
             .clear_completed_at()
             .commit()
             .await?;
         }
-        let requeued = step_ids.len() as u64;
         Self::merge_run(
             run_id,
             json!({
@@ -751,33 +885,6 @@ impl DeletionService {
                 "retried_by": by.to_string(),
                 "retried_at": Utc::now(),
                 "completed_at": Value::Null,
-            }),
-            &sys,
-        )
-        .await?;
-
-        for step_id in step_ids {
-            run_valence_deletion_step_worker(v.clone(), run_id.to_string(), step_id)
-                .await
-                .map_err(|e| Error::Internal(format!("deletion step retry failed: {e}")))?;
-        }
-
-        let run_after = Self::get_run_json(run_id, &sys)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("deletion run {run_id} not found")))?;
-        if run_status(&run_after) == "cancelled" {
-            return Ok(requeued);
-        }
-        let terminal = if run_counter(&run_after, "failed_steps") > 0 {
-            "failed"
-        } else {
-            "completed"
-        };
-        Self::merge_run(
-            run_id,
-            json!({
-                "status": terminal,
-                "completed_at": Utc::now(),
             }),
             &sys,
         )

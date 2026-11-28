@@ -129,8 +129,8 @@ mod generated {
 
 pub use generated::{
     ValenceDeletionError, ValenceDeletionStep, ValenceDeletionStepAction,
-    ValenceDeletionStepMutable, ValenceDeletionStepStatus, ValenceIterBatch,
-    ValenceIterBatchMutable, ValenceIterBatchStatus, ValenceIterRowError,
+    ValenceDeletionStepFailureKind, ValenceDeletionStepMutable, ValenceDeletionStepStatus,
+    ValenceIterBatch, ValenceIterBatchMutable, ValenceIterBatchStatus, ValenceIterRowError,
     ValenceIterRowErrorErrorKind, ValenceIterRun, ValenceIterRunMutable, ValenceIterRunStatus,
 };
 

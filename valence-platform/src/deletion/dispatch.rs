@@ -14,6 +14,7 @@ static DELETION_CHRONON: OnceLock<Arc<dyn ChrononCoordinatorBackend>> = OnceLock
 static FORCE_UNREGISTERED_FOR_TESTS: AtomicBool = AtomicBool::new(false);
 
 const CHRONON_DELETION_ORCHESTRATOR: &str = "valence-deletion-orchestrator";
+const CHRONON_DELETION_RETRY: &str = "valence-deletion-retry";
 
 /// `true` after a successful [`register_deletion_dispatch`] (unless a test forces unregistered).
 pub fn is_deletion_chronon_registered() -> bool {
@@ -38,6 +39,22 @@ pub fn force_deletion_chronon_unregistered_for_tests(force: bool) {
 pub async fn run_deletion_orchestrator_now_for_registered_backend(
     run_id: &str,
 ) -> valence::Result<()> {
+    run_now_for_registered_backend(CHRONON_DELETION_ORCHESTRATOR, run_id).await
+}
+
+/// `run_now` the manual `valence-deletion-retry` job with `{"run_id": run_id}`, using the
+/// Chronon instance from [`register_deletion_dispatch`]. The job runs the queued steps of a run
+/// [`DeletionService::requeue_failed_steps`](super::run_service::DeletionService::requeue_failed_steps)
+/// re-queued.
+///
+/// # Errors
+///
+/// Chronon not registered, job missing, or `run_now` failure.
+pub async fn run_deletion_retry_now_for_registered_backend(run_id: &str) -> valence::Result<()> {
+    run_now_for_registered_backend(CHRONON_DELETION_RETRY, run_id).await
+}
+
+async fn run_now_for_registered_backend(job_name: &str, run_id: &str) -> valence::Result<()> {
     if FORCE_UNREGISTERED_FOR_TESTS.load(Ordering::SeqCst) {
         return Err(valence::Error::Internal(
             "deletion: Chronon backend not registered; call register_deletion_dispatch at bootstrap"
@@ -51,11 +68,9 @@ pub async fn run_deletion_orchestrator_now_for_registered_backend(
         )
     })?;
     let job = b
-        .get_job_by_name(CHRONON_DELETION_ORCHESTRATOR)
+        .get_job_by_name(job_name)
         .await
-        .ok_or_else(|| {
-            valence::Error::Internal("Chronon job valence-deletion-orchestrator not found".into())
-        })?;
+        .ok_or_else(|| valence::Error::Internal(format!("Chronon job {job_name} not found")))?;
     b.run_now_with_params(&job.job_id, Some(serde_json::json!({ "run_id": run_id })))
         .await
         .map_err(|e| valence::Error::Internal(e.to_string()))?;

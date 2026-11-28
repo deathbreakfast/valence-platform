@@ -8,7 +8,7 @@ valence_schema! {
     ValenceDeletionStep {
         repository: "https://github.com/unified-field-dev/valence-platform",
         table: "valence_deletion_step",
-        version: "0.1.0",
+        version: "0.2.0",
         database: crate::DEFAULT_PLATFORM_STORAGE,
         description: "One deletion DAG node (one record to process in a run)",
 
@@ -92,6 +92,10 @@ valence_schema! {
             },
             error_message: {
                 r#type: FieldType::String,
+                required: false,
+            },
+            failure_kind: {
+                r#type: FieldType::Enum(&["restrict_violation", "backend_error", "privacy_deny"]),
                 required: false,
             },
             started_at: {

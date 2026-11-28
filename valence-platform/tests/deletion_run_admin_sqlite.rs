@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use valence::deletion::dag::RestrictViolation;
 use valence::evaluator::DEFAULT_IN_MEMORY;
-use valence::privacy_policies::common::PUBLIC_READ;
+use valence::privacy_policies::common::{PUBLIC_READ, SYSTEM_ONLY};
 use valence::schema::{SchemaMetadata, SchemaMetadataInit};
 use valence::schema_api::{
     Schema, SchemaMeta, SchemaPolicies, SchemaPolicyRule, SchemaPolicyRules, SchemaPrivacy,
@@ -23,11 +23,17 @@ use valence_platform::deletion::run_service::{
     CancelOutcome, DeletionFailureKind, DeletionSchemaSummary, DeletionService,
     DeletionSummaryAction,
 };
-use valence_platform::{ValenceDeletionStep, ValenceDeletionStepAction, ValenceDeletionStepStatus};
+use valence_platform::deletion::step_worker::run_valence_deletion_step_worker;
+use valence_platform::{
+    ValenceDeletionStep, ValenceDeletionStepAction, ValenceDeletionStepFailureKind,
+    ValenceDeletionStepStatus,
+};
 
 const ITEM: &str = "ra_item";
+/// Readable by anyone, deletable only by System, so a user's delete step is denied.
+const LOCKED: &str = "ra_locked";
 
-fn schema_meta(name: &'static str) -> &'static SchemaMetadata {
+fn schema_meta(name: &'static str, delete_system_only: bool) -> &'static SchemaMetadata {
     let public = Some(SchemaPolicyRules {
         allow: vec![SchemaPolicyRule {
             name: "PUBLIC".into(),
@@ -36,6 +42,18 @@ fn schema_meta(name: &'static str) -> &'static SchemaMetadata {
         }],
         ..SchemaPolicyRules::default()
     });
+    let delete = if delete_system_only {
+        Some(SchemaPolicyRules {
+            allow: vec![SchemaPolicyRule {
+                name: "SYSTEM_ONLY".into(),
+                description: None,
+                evaluator: Some(&SYSTEM_ONLY),
+            }],
+            ..SchemaPolicyRules::default()
+        })
+    } else {
+        public.clone()
+    };
     let schema: &'static Schema = Box::leak(Box::new(Schema {
         name: name.to_string(),
         version: "0.1.0".into(),
@@ -46,8 +64,8 @@ fn schema_meta(name: &'static str) -> &'static SchemaMetadata {
             write: "t".into(),
         },
         policies: Some(SchemaPolicies {
-            read: public.clone(),
-            delete: public,
+            read: public,
+            delete,
             ..SchemaPolicies::default()
         }),
         fields: vec![],
@@ -73,7 +91,11 @@ fn schema_meta(name: &'static str) -> &'static SchemaMetadata {
 }
 
 valence::inventory::submit! {
-    SchemaMetadataInit(|| schema_meta(ITEM))
+    SchemaMetadataInit(|| schema_meta(ITEM, false))
+}
+
+valence::inventory::submit! {
+    SchemaMetadataInit(|| schema_meta(LOCKED, true))
 }
 
 async fn sqlite_boot() -> Valence {
@@ -117,6 +139,7 @@ struct StepFixture<'a> {
     depth: i64,
     status: ValenceDeletionStepStatus,
     error: Option<&'a str>,
+    failure_kind: Option<ValenceDeletionStepFailureKind>,
 }
 
 async fn seed_step(boot: &Valence, run_id: &str, step: StepFixture<'_>) -> String {
@@ -136,6 +159,7 @@ async fn seed_step(boot: &Valence, run_id: &str, step: StepFixture<'_>) -> Strin
         "fixture".to_string(),
         ITEM.to_string(),
         step.error.map(str::to_string),
+        step.failure_kind,
         None,
         None,
     )
@@ -243,6 +267,7 @@ async fn summary_groups_steps_by_table_in_plan_order_happy() {
                 depth,
                 status,
                 error: None,
+                failure_kind: None,
             },
         )
         .await;
@@ -271,7 +296,8 @@ async fn summary_groups_steps_by_table_in_plan_order_happy() {
 }
 
 #[tokio::test]
-async fn restrict_failure_names_the_blocking_table_sad() {
+async fn legacy_restrict_failure_names_the_blocking_table_sad() {
+    // A run that failed before `failure_kind` was stored: only the Debug text is there.
     let boot = sqlite_boot().await;
     let run_id = DeletionService::create_run(ITEM, "f1", actor_json("alice"), &boot)
         .await
@@ -304,7 +330,8 @@ async fn restrict_failure_names_the_blocking_table_sad() {
 }
 
 #[tokio::test]
-async fn step_failure_is_classified_and_scrubbed_sad() {
+async fn legacy_step_failure_is_classified_and_scrubbed_sad() {
+    // Steps that failed before `failure_kind` was stored are classified from their message.
     let boot = sqlite_boot().await;
     let run_id = DeletionService::create_run(ITEM, "f2", actor_json("alice"), &boot)
         .await
@@ -321,6 +348,7 @@ async fn step_failure_is_classified_and_scrubbed_sad() {
             error: Some(
                 "Database error: delete of kid-77 failed: UNIQUE constraint on 'dana@example.com'",
             ),
+            failure_kind: None,
         },
     )
     .await;
@@ -356,6 +384,7 @@ async fn step_failure_is_classified_and_scrubbed_sad() {
             depth: 0,
             status: ValenceDeletionStepStatus::Failed,
             error: Some("Privacy policy violation: Access denied by block policy"),
+            failure_kind: None,
         },
     )
     .await;
@@ -371,6 +400,111 @@ async fn step_failure_is_classified_and_scrubbed_sad() {
         .unwrap()
         .unwrap();
     assert_eq!(failure.failure_kind, DeletionFailureKind::PrivacyDeny);
+}
+
+#[tokio::test]
+async fn stored_failure_kind_wins_over_the_message_text_edge() {
+    let boot = sqlite_boot().await;
+    let run_id = DeletionService::create_run(ITEM, "f5", actor_json("alice"), &boot)
+        .await
+        .unwrap();
+    seed_step(
+        &boot,
+        &run_id,
+        StepFixture {
+            table: ITEM,
+            record_id: "f5",
+            action: ValenceDeletionStepAction::CascadeDelete,
+            depth: 0,
+            status: ValenceDeletionStepStatus::Failed,
+            error: Some("Privacy policy violation: looks like a deny, but storage failed"),
+            failure_kind: Some(ValenceDeletionStepFailureKind::BackendError),
+        },
+    )
+    .await;
+    DeletionService::merge_run(
+        &run_id,
+        json!({"status": "failed", "failed_steps": 1}),
+        &boot,
+    )
+    .await
+    .unwrap();
+    let failure = DeletionService::deletion_run_failure(&run_id, &boot)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failure.failure_kind, DeletionFailureKind::BackendError);
+}
+
+#[tokio::test]
+async fn step_worker_stores_privacy_deny_sad() {
+    let boot = sqlite_boot().await;
+    boot.backend_for_table(LOCKED)
+        .unwrap()
+        .create_record(LOCKED, json!({"id": {"table": LOCKED, "id": "l1"}}))
+        .await
+        .unwrap();
+    let run_id = DeletionService::create_run(LOCKED, "l1", actor_json("alice"), &boot)
+        .await
+        .unwrap();
+    let step_id = seed_step(
+        &boot,
+        &run_id,
+        StepFixture {
+            table: LOCKED,
+            record_id: "l1",
+            action: ValenceDeletionStepAction::CascadeDelete,
+            depth: 0,
+            status: ValenceDeletionStepStatus::Queued,
+            error: None,
+            failure_kind: None,
+        },
+    )
+    .await;
+    DeletionService::merge_run(
+        &run_id,
+        json!({"status": "processing", "total_steps": 1}),
+        &boot,
+    )
+    .await
+    .unwrap();
+
+    run_valence_deletion_step_worker(boot.clone(), run_id.clone(), step_id.clone())
+        .await
+        .expect("a denied step is recorded, not returned");
+
+    let step = ValenceDeletionStep::get(
+        &step_id,
+        &boot,
+        valence::use_!(r"**Test:** Fixture deletion step reload for `deletion_run_admin_sqlite` so the suite can check the stored failure kind. CI and developers running the suite only."),
+    )
+    .await
+    .unwrap()
+    .expect("step row");
+    assert_eq!(*step.status(), ValenceDeletionStepStatus::Failed);
+    assert_eq!(
+        step.failure_kind(),
+        Some(&ValenceDeletionStepFailureKind::PrivacyDeny)
+    );
+    assert!(
+        boot.backend_for_table(LOCKED)
+            .unwrap()
+            .get_record(LOCKED, "l1")
+            .await
+            .unwrap()
+            .is_some(),
+        "a denied step keeps the record"
+    );
+
+    DeletionService::merge_run(&run_id, json!({"status": "failed"}), &boot)
+        .await
+        .unwrap();
+    let failure = DeletionService::deletion_run_failure(&run_id, &boot)
+        .await
+        .unwrap()
+        .expect("failed run has a failure");
+    assert_eq!(failure.failure_kind, DeletionFailureKind::PrivacyDeny);
+    assert_eq!(failure.table, LOCKED);
 }
 
 #[tokio::test]
@@ -406,6 +540,7 @@ async fn retry_reruns_failed_steps_and_completes_the_run_happy() {
             depth: 0,
             status: ValenceDeletionStepStatus::Failed,
             error: Some("Database error: database is locked"),
+            failure_kind: Some(ValenceDeletionStepFailureKind::BackendError),
         },
     )
     .await;
@@ -440,6 +575,10 @@ async fn retry_reruns_failed_steps_and_completes_the_run_happy() {
     .expect("step row");
     assert_eq!(*step.status(), ValenceDeletionStepStatus::Completed);
     assert!(step.error_message().is_none());
+    assert!(
+        step.failure_kind().is_none(),
+        "a retry clears the stored kind"
+    );
     assert!(
         boot.backend_for_table(ITEM)
             .unwrap()

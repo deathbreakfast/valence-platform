@@ -5,7 +5,7 @@
 #![allow(missing_docs)]
 
 use super::boson_setup::VALENCE_DELETION_STEP_WORKER_TASK;
-use super::run_service::DeletionService;
+use super::run_service::{bare_step_id, restrict_failure_patch, step_plan_order, DeletionService};
 use super::step_worker::run_valence_deletion_step_worker;
 use crate::{ValenceDeletionStep, ValenceDeletionStepAction, ValenceDeletionStepStatus};
 use anyhow::{anyhow, Context};
@@ -31,14 +31,24 @@ pub enum ValenceDeletionOrchestratorStepDispatch {
     InlineWorker,
 }
 
-async fn enqueue_step_job(valence: &Valence, run_id: &str, step_id: &str) -> anyhow::Result<()> {
+/// Enqueue one step job. `attempt` tells a retry's job apart from the step's first one, which
+/// Boson would otherwise drop as a duplicate of the `{run_id}:{step_id}` idempotency key.
+async fn enqueue_step_job(
+    valence: &Valence,
+    run_id: &str,
+    step_id: &str,
+    attempt: Option<&str>,
+) -> anyhow::Result<()> {
     let b = boson_runtime::default().ok_or_else(|| anyhow!("boson not configured"))?;
     let actor_json = serde_json::to_value(valence.actor())?;
     let params = serde_json::json!({
         "run_id": run_id,
         "step_id": step_id,
     });
-    let idem = Some(format!("{run_id}:{step_id}"));
+    let idem = Some(match attempt {
+        Some(attempt) => format!("{run_id}:{step_id}:{attempt}"),
+        None => format!("{run_id}:{step_id}"),
+    });
     let mut backoff = RATE_LIMIT_BACKOFF_START_MS;
     loop {
         match b
@@ -60,10 +70,25 @@ async fn enqueue_step_job(valence: &Valence, run_id: &str, step_id: &str) -> any
     }
 }
 
-/// Whether any step of `run_id` at `depth` is still queued or in progress.
+/// The step action of sub-wave `wave_ord` within one depth (remove_edge, set_null, then
+/// cascade_delete), matching [`DeletionAction::wave_order`](valence::deletion::dag::DeletionAction::wave_order).
+fn wave_action(wave_ord: u8) -> ValenceDeletionStepAction {
+    match wave_ord {
+        0 => ValenceDeletionStepAction::RemoveEdge,
+        1 => ValenceDeletionStepAction::SetNull,
+        _ => ValenceDeletionStepAction::CascadeDelete,
+    }
+}
+
+/// Whether any `action` step of `run_id` at `depth` is still queued or in progress.
 ///
 /// Built with [`QueryCore`] so Valence compiles it for whichever engine stores the steps.
-async fn wave_has_inflight(valence: &Valence, run_id: &str, depth: u32) -> anyhow::Result<bool> {
+async fn wave_has_inflight(
+    valence: &Valence,
+    run_id: &str,
+    depth: u32,
+    action: &ValenceDeletionStepAction,
+) -> anyhow::Result<bool> {
     for status in [
         ValenceDeletionStepStatus::Queued,
         ValenceDeletionStepStatus::InProgress,
@@ -71,6 +96,10 @@ async fn wave_has_inflight(valence: &Valence, run_id: &str, depth: u32) -> anyho
         let rows: Vec<Value> = QueryCore::new("valence_deletion_step".to_string())
             .where_string("run_id".to_string(), StringPredicate::Equals(run_id.to_string()))
             .where_int("depth".to_string(), IntPredicate::Equals(i64::from(depth)))
+            .where_string(
+                "action".to_string(),
+                StringPredicate::Equals(action.as_str().to_string()),
+            )
             .where_string(
                 "status".to_string(),
                 StringPredicate::Equals(status.as_str().to_string()),
@@ -86,7 +115,12 @@ async fn wave_has_inflight(valence: &Valence, run_id: &str, depth: u32) -> anyho
     Ok(false)
 }
 
-async fn wait_wave(valence: &Valence, run_id: &str, depth: u32) -> anyhow::Result<()> {
+async fn wait_wave(
+    valence: &Valence,
+    run_id: &str,
+    depth: u32,
+    action: &ValenceDeletionStepAction,
+) -> anyhow::Result<()> {
     loop {
         let st = DeletionService::get_run_json(run_id, valence)
             .await?
@@ -97,7 +131,7 @@ async fn wait_wave(valence: &Valence, run_id: &str, depth: u32) -> anyhow::Resul
         if st.as_deref() == Some("cancelled") {
             return Ok(());
         }
-        if !wave_has_inflight(valence, run_id, depth).await? {
+        if !wave_has_inflight(valence, run_id, depth, action).await? {
             break;
         }
         sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
@@ -243,11 +277,7 @@ async fn orchestrate(
     if !dag.restrict_violations.is_empty() {
         DeletionService::merge_run(
             &run_id,
-            serde_json::json!({
-                "status": "failed",
-                "error_message": format!("{violations:?}", violations = dag.restrict_violations),
-                "completed_at": Utc::now(),
-            }),
+            restrict_failure_patch(&dag.restrict_violations),
             &sys,
         )
         .await
@@ -335,6 +365,7 @@ async fn orchestrate(
                     None,
                     None,
                     None,
+                    None,
                 )
                 .map_err(|e| anyhow!("{}", e))?;
                 ValenceDeletionStep::upsert(&step_id, row, &sys, valence::use_!(r"When **Valence platform iter and deletion** needs to persist work, we **save Valence Deletion Step** so the next step in that feature can continue with the latest values. People and services allowed for **Valence platform iter and deletion** use this data for that workflow—not as a general export of unrelated personal fields."))
@@ -343,7 +374,7 @@ async fn orchestrate(
 
                 match dispatch {
                     ValenceDeletionOrchestratorStepDispatch::BosonQueue => {
-                        enqueue_step_job(&valence, &run_id, &step_id).await?;
+                        enqueue_step_job(&valence, &run_id, &step_id, None).await?;
                     }
                     ValenceDeletionOrchestratorStepDispatch::InlineWorker => {
                         run_valence_deletion_step_worker(valence.clone(), run_id.clone(), step_id)
@@ -352,12 +383,18 @@ async fn orchestrate(
                 }
             }
             if dispatch == ValenceDeletionOrchestratorStepDispatch::BosonQueue {
-                wait_wave(&sys, &run_id, d).await?;
+                wait_wave(&sys, &run_id, d, &wave_action(wave_ord)).await?;
             }
         }
     }
 
-    let run_after = DeletionService::get_run_json(&run_id, &sys)
+    finish_run(&sys, &run_id).await
+}
+
+/// End a run whose steps have all run: `failed` when any step failed, else `completed`. A
+/// cancelled run is left as it is.
+async fn finish_run(sys: &Valence, run_id: &str) -> anyhow::Result<()> {
+    let run_after = DeletionService::get_run_json(run_id, sys)
         .await?
         .context("run missing after orchestration")?;
     if run_after.get("status").and_then(|s| s.as_str()) == Some("cancelled") {
@@ -369,16 +406,142 @@ async fn orchestrate(
         .unwrap_or(0);
     let terminal = if failed > 0 { "failed" } else { "completed" };
     DeletionService::merge_run(
-        &run_id,
+        run_id,
         serde_json::json!({
             "status": terminal,
             "completed_at": Utc::now(),
         }),
-        &sys,
+        sys,
     )
     .await
     .map_err(|e| anyhow!("{}", e))?;
     Ok(())
+}
+
+/// Run the queued steps of a retried run wave by wave in plan order, then finish the run.
+///
+/// Only acts on a `processing` run, which is where
+/// [`DeletionService::requeue_failed_steps`] leaves it; a cancelled run gets its queued steps
+/// skipped, and any other status is left alone.
+async fn retry_queued_steps(
+    boot_valence: Valence,
+    run_id: String,
+    dispatch: ValenceDeletionOrchestratorStepDispatch,
+) -> anyhow::Result<()> {
+    let sys = boot_valence.with_actor(valence::Actor::System {
+        operation: "valence_deletion_orchestrator".into(),
+    });
+    let run = DeletionService::get_run_json(&run_id, &sys)
+        .await?
+        .context("deletion run not found")?;
+    match run.get("status").and_then(|s| s.as_str()) {
+        Some("processing") => {}
+        Some("cancelled") => return mark_remaining_queued_skipped(&sys, &run_id).await,
+        _ => return Ok(()),
+    }
+    let valence = DeletionService::requester_valence_from_run(&run_id, &boot_valence)
+        .await
+        .map_err(|e| anyhow!("requester actor restore failed: {e}"))?;
+    // The same retry keeps the same idempotency keys if Chronon runs this job twice.
+    let attempt = match run.get("retried_at") {
+        Some(Value::String(at)) => format!("retry-{at}"),
+        Some(Value::Null) | None => "retry".to_string(),
+        Some(other) => format!("retry-{other}"),
+    };
+
+    let mut steps =
+        DeletionService::list_run_steps(&run_id, Some(ValenceDeletionStepStatus::Queued), &sys)
+            .await?;
+    steps.sort_by_key(step_plan_order);
+    for wave in steps.chunk_by(|a, b| step_plan_order(a) == step_plan_order(b)) {
+        let status = DeletionService::get_run_json(&run_id, &sys)
+            .await?
+            .and_then(|j| j.get("status").and_then(|s| s.as_str()).map(str::to_string));
+        if status.as_deref() == Some("cancelled") {
+            mark_remaining_queued_skipped(&sys, &run_id).await?;
+            return Ok(());
+        }
+        let first = &wave[0];
+        let depth = u32::try_from(*first.depth())
+            .map_err(|_| anyhow!("deletion step has a negative depth"))?;
+        let action = first.action().clone();
+        for step in wave {
+            let step_id = bare_step_id(step)?;
+            match dispatch {
+                ValenceDeletionOrchestratorStepDispatch::BosonQueue => {
+                    enqueue_step_job(&valence, &run_id, &step_id, Some(&attempt)).await?;
+                }
+                ValenceDeletionOrchestratorStepDispatch::InlineWorker => {
+                    run_valence_deletion_step_worker(boot_valence.clone(), run_id.clone(), step_id)
+                        .await?;
+                }
+            }
+        }
+        if dispatch == ValenceDeletionOrchestratorStepDispatch::BosonQueue {
+            wait_wave(&sys, &run_id, depth, &action).await?;
+        }
+    }
+    finish_run(&sys, &run_id).await
+}
+
+/// Run [`retry_queued_steps`]; if it fails partway, mark the run `failed` with the error.
+async fn run_valence_deletion_retry_impl(
+    boot_valence: Valence,
+    run_id: String,
+    dispatch: ValenceDeletionOrchestratorStepDispatch,
+) -> anyhow::Result<()> {
+    let result = retry_queued_steps(boot_valence.clone(), run_id.clone(), dispatch).await;
+    if let Err(e) = &result {
+        mark_run_failed(&boot_valence, &run_id, e).await;
+    }
+    result
+}
+
+/// Production retry path: enqueue the re-queued steps of a run to Boson wave by wave, wait
+/// for each wave, then finish the run (`completed`, or `failed` if a step failed again).
+///
+/// Call after [`DeletionService::requeue_failed_steps`]. The Chronon job
+/// `valence-deletion-retry` runs this, so
+/// [`DeletionService::retry_failed_steps`] can return before the steps finish.
+///
+/// # Errors
+///
+/// Missing run, requester actor restore, step listing, or Boson enqueue failures; the run is
+/// marked `failed` with the error.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// use valence_platform::deletion::orchestrator::run_valence_deletion_retry;
+/// use valence_platform::deletion::run_service::DeletionService;
+///
+/// DeletionService::requeue_failed_steps(&run_id, admin_json, &valence).await?;
+/// run_valence_deletion_retry(valence.clone(), run_id.clone()).await?;
+/// ```
+pub async fn run_valence_deletion_retry(valence: Valence, run_id: String) -> anyhow::Result<()> {
+    run_valence_deletion_retry_impl(
+        valence,
+        run_id,
+        ValenceDeletionOrchestratorStepDispatch::BosonQueue,
+    )
+    .await
+}
+
+/// Embedded / tests: run the re-queued steps of a run inline (no Boson), then finish the run.
+///
+/// # Errors
+///
+/// As [`run_valence_deletion_retry`], plus step-worker failures.
+pub async fn run_valence_deletion_retry_inline_steps(
+    valence: Valence,
+    run_id: String,
+) -> anyhow::Result<()> {
+    run_valence_deletion_retry_impl(
+        valence,
+        run_id,
+        ValenceDeletionOrchestratorStepDispatch::InlineWorker,
+    )
+    .await
 }
 
 /// Production path: enqueue Boson step workers depth-by-depth.
@@ -436,4 +599,17 @@ pub async fn valence_deletion_orchestrator(
 ) -> anyhow::Result<()> {
     let valence = chronon_valence_identity::valence_from_context(&*ctx)?;
     run_valence_deletion_orchestrator(valence, run_id).await
+}
+
+#[chronon_coordinator_macros::script(
+    name = "valence_deletion_retry",
+    default_job(job = "valence-deletion-retry", manual)
+)]
+/// Chronon script entry: forwards to [`run_valence_deletion_retry`].
+pub async fn valence_deletion_retry(
+    ctx: Box<dyn chronon_core::ScriptContext>,
+    run_id: String,
+) -> anyhow::Result<()> {
+    let valence = chronon_valence_identity::valence_from_context(&*ctx)?;
+    run_valence_deletion_retry(valence, run_id).await
 }
