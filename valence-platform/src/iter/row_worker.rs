@@ -161,6 +161,7 @@ fn error_rule(stage: &str, error: &valence::Error) -> String {
         valence::Error::Serialization { .. } => "serialization",
         valence::Error::PendingDeletion(_) => "pending_deletion",
         valence::Error::Identity(_) => "identity",
+        valence::Error::Conflict(_) => "conflict",
     };
     format!("{stage}:{kind}")
 }

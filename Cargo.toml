@@ -157,3 +157,17 @@ chronon-core = { git = "https://github.com/unified-field-dev/chronon", branch = 
 chronon-executor = { git = "https://github.com/unified-field-dev/chronon", branch = "main" }
 chronon-scheduler = { git = "https://github.com/unified-field-dev/chronon", branch = "main" }
 chronon-telemetry = { git = "https://github.com/unified-field-dev/chronon", branch = "main" }
+
+# valence::Error::Conflict (valence #74) is not on unified-field-dev main yet. Pinned to a fork
+# commit that has it; drop once it lands.
+[patch."https://github.com/unified-field-dev/valence"]
+uf-valence = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence-core = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence-codegen = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence-macros = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence-telemetry = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence-backend-mem = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence-backend-sqlite = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence-backend-sql = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence-schema-dsl = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence-data-use-scan = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }

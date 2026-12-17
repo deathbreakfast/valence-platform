@@ -282,6 +282,7 @@ fn error_class(e: &valence::Error) -> &'static str {
         valence::Error::PendingDeletion(_) => "pending_deletion",
         valence::Error::Serialization { .. } => "serialization",
         valence::Error::Identity(_) => "identity",
+        valence::Error::Conflict(_) => "conflict",
     }
 }
 

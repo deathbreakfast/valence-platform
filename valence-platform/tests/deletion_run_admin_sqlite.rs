@@ -73,6 +73,7 @@ fn schema_meta(name: &'static str, delete_system_only: bool) -> &'static SchemaM
         connections: Vec::new(),
         side_effects: Vec::new(),
         iters: Vec::new(),
+        indexes: Vec::new(),
         composite_key: Vec::new(),
         retired_fields: Vec::new(),
         partition_export: None,
