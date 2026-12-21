@@ -50,4 +50,6 @@ allow-git = [
     "https://github.com/unified-field-dev/chronon-valence-identity",
     "https://github.com/unified-field-dev/quark",
     "https://github.com/unified-field-dev/valence",
+    # TEMPORARY: the [patch] section in Cargo.toml builds from the fork until this reaches unified-field-dev.
+    "https://github.com/deathbreakfast/valence",
 ]
