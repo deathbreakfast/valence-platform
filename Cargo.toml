@@ -158,16 +158,16 @@ chronon-executor = { git = "https://github.com/unified-field-dev/chronon", branc
 chronon-scheduler = { git = "https://github.com/unified-field-dev/chronon", branch = "main" }
 chronon-telemetry = { git = "https://github.com/unified-field-dev/chronon", branch = "main" }
 
-# valence::Error::Conflict (valence #74) is not on unified-field-dev main yet. Pinned to a fork
-# commit that has it; drop once it lands.
+# valence::Error::Conflict is not on unified-field-dev main yet. Built against the fork's
+# feat/usability-pass-one, which has it; drop once it lands.
 [patch."https://github.com/unified-field-dev/valence"]
-uf-valence = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
-uf-valence-core = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
-uf-valence-codegen = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
-uf-valence-macros = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
-uf-valence-telemetry = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
-uf-valence-backend-mem = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
-uf-valence-backend-sqlite = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
-uf-valence-backend-sql = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
-uf-valence-schema-dsl = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
-uf-valence-data-use-scan = { git = "https://github.com/deathbreakfast/valence", rev = "94f91c9" }
+uf-valence = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }
+uf-valence-core = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }
+uf-valence-codegen = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }
+uf-valence-macros = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }
+uf-valence-telemetry = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }
+uf-valence-backend-mem = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }
+uf-valence-backend-sqlite = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }
+uf-valence-backend-sql = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }
+uf-valence-schema-dsl = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }
+uf-valence-data-use-scan = { git = "https://github.com/deathbreakfast/valence", branch = "feat/usability-pass-one" }

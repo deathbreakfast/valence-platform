@@ -283,6 +283,7 @@ fn error_class(e: &valence::Error) -> &'static str {
         valence::Error::Serialization { .. } => "serialization",
         valence::Error::Identity(_) => "identity",
         valence::Error::Conflict(_) => "conflict",
+        valence::Error::PreconditionFailed(_) => "precondition_failed",
     }
 }
 
