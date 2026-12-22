@@ -43,6 +43,8 @@ boson-macros = { workspace = true }
 [dev-dependencies]
 # The Boson-queue deletion test drives step jobs through an in-memory queue.
 boson-backend-mem = { workspace = true }
+# The run-schema upgrade test writes a pre-upgrade row with raw SQL.
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 
 [build-dependencies]
 valence-codegen = { workspace = true }

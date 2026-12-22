@@ -3,7 +3,7 @@
 // Field is `target_table` (not `table_name`) to avoid colliding with generated `table_name()` getters vs `Model::table_name()`.
 
 use ::valence::prelude::*;
-use ::valence::privacy_policies::common::{AUTHENTICATED, SYSTEM_ONLY};
+use ::valence::privacy_policies::common::SYSTEM_ONLY;
 
 
 valence_schema! {
@@ -21,19 +21,19 @@ valence_schema! {
         policies: {
             read: {
                 always_allow: [],
-                allow: [AUTHENTICATED],
+                allow: [SYSTEM_ONLY, crate::access::INITIATED_BY_VIEWER, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
             create: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
             update: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },

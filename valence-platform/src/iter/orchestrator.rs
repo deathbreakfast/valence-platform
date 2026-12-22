@@ -163,6 +163,7 @@ async fn run_valence_iter_orchestrator_impl(
             last_bare_id.clone(),
             Utc::now(),
             None,
+            Some(run_row.initiated_by().clone()),
         )
         .map_err(|e| anyhow!("{}", e))?;
         let batch = ValenceIterBatch::upsert(&batch_id, batch, &valence, valence::use_!(r"When **Valence platform iter and deletion** needs to persist work, we **save Valence Iter Batch** so the next step in that feature can continue with the latest values. People and services allowed for **Valence platform iter and deletion** use this data for that workflow—not as a general export of unrelated personal fields."))

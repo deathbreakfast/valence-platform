@@ -29,6 +29,12 @@
 //!   API reference: [`ttl::sweep::register_ttl_service`],
 //!   [`ttl::sweep::run_valence_ttl_sweep_inline`],
 //!   [`ttl::sweep::resync_valence_ttl_sweep_job_cron_if_present`].
+//! - **Run access** — Lets requesters follow their own deletion and iter runs and lets platform
+//!   admins, a check your host registers, read and manage all of them; nobody else sees a run.
+//!   [Get started](crate::access#register-the-admin-check).
+//!   [See who can read a run](crate::access#see-who-can-read-a-run).
+//!   API reference: [`access::register_platform_admin_check`], [`access::PlatformAdminCheck`],
+//!   [`access::PLATFORM_ADMIN`].
 //! - **Deletion debug** — Exposes opt-in Axum routes that list deletion runs and traces behind
 //!   env and header gates for local debugging.
 //!   [Get started](crate::deletion::debug#guide-wire-the-debug-router).
@@ -42,16 +48,22 @@
 //!
 //! ## Getting started
 //!
-//! Register all three dispatch paths once at host boot (Chronon backend from your coordinator):
+//! Register all three dispatch paths once at host boot (Chronon backend from your coordinator),
+//! along with your platform admin check ([Run access](crate::access#register-the-admin-check)):
 //!
 //! ```rust,no_run
 //! use std::sync::Arc;
 //! use chronon_coordinator::ChrononCoordinatorBackend;
+//! use valence_platform::access::{register_platform_admin_check, PlatformAdminCheck};
 //! use valence_platform::deletion::dispatch::register_deletion_dispatch;
 //! use valence_platform::iter::dispatch::register_iter_dispatch;
 //! use valence_platform::ttl::sweep::register_ttl_service;
 //!
-//! fn wire_valence_platform(chronon: Arc<dyn ChrononCoordinatorBackend>) {
+//! fn wire_valence_platform(
+//!     chronon: Arc<dyn ChrononCoordinatorBackend>,
+//!     admins: Arc<dyn PlatformAdminCheck>,
+//! ) {
+//!     register_platform_admin_check(admins);
 //!     register_iter_dispatch(Arc::clone(&chronon));
 //!     register_deletion_dispatch(Arc::clone(&chronon));
 //!     register_ttl_service(chronon);
@@ -128,12 +140,14 @@ mod generated {
 }
 
 pub use generated::{
-    ValenceDeletionError, ValenceDeletionStep, ValenceDeletionStepAction,
-    ValenceDeletionStepFailureKind, ValenceDeletionStepMutable, ValenceDeletionStepStatus,
-    ValenceIterBatch, ValenceIterBatchMutable, ValenceIterBatchStatus, ValenceIterRowError,
-    ValenceIterRowErrorErrorKind, ValenceIterRun, ValenceIterRunMutable, ValenceIterRunStatus,
+    ValenceDeletionError, ValenceDeletionRun, ValenceDeletionRunMutable, ValenceDeletionStep,
+    ValenceDeletionStepAction, ValenceDeletionStepFailureKind, ValenceDeletionStepMutable,
+    ValenceDeletionStepStatus, ValenceIterBatch, ValenceIterBatchMutable, ValenceIterBatchStatus,
+    ValenceIterRowError, ValenceIterRowErrorErrorKind, ValenceIterRun, ValenceIterRunMutable,
+    ValenceIterRunStatus,
 };
 
+pub mod access;
 pub mod deletion;
 pub mod iter;
 pub mod ttl;

@@ -8,7 +8,7 @@ valence_schema! {
     ValenceDeletionError {
         repository: "https://github.com/unified-field-dev/valence-platform",
         table: "valence_deletion_error",
-        version: "0.1.0",
+        version: "0.2.0",
         database: crate::DEFAULT_PLATFORM_STORAGE,
         description: "Error record for a single deletion step that failed",
 
@@ -19,19 +19,19 @@ valence_schema! {
         policies: {
             read: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::REQUESTED_BY_VIEWER, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
             create: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
             update: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
@@ -72,6 +72,10 @@ valence_schema! {
             created_at: {
                 r#type: FieldType::DateTime,
                 required: true,
+            },
+            requested_by: {
+                r#type: FieldType::String,
+                required: false,
             },
         ]
     }

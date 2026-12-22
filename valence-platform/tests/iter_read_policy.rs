@@ -1,4 +1,5 @@
-//! Iter control rows: signed-in operators can read them; only System writes them.
+//! Iter control rows: the initiator and platform admins read them; only System and platform
+//! admins write them.
 
 #![allow(missing_docs, clippy::expect_used, clippy::unwrap_used)]
 
@@ -9,6 +10,8 @@ use valence::{
     register_backend_logical_names, router_key, Actor, DatabaseBackend, DatabaseRouter, Model,
     RegisterBackendLogicalNamesOptions, SqliteBackend, Valence, SQLITE_ENGINE_ID,
 };
+use valence_platform::access::{PlatformAdminCheck, PlatformAdminCheckPort};
+use valence_platform::iter::run_service::{IterRunOptions, IterService};
 use valence_platform::{
     ValenceIterBatch, ValenceIterBatchStatus, ValenceIterRowError, ValenceIterRowErrorErrorKind,
     ValenceIterRun, ValenceIterRunStatus,
@@ -17,6 +20,22 @@ use valence_platform::{
 const RUN_ID: &str = "read-policy-run";
 const BATCH_ID: &str = "read-policy-batch";
 const ROW_ERROR_ID: &str = "read-policy-row-error";
+const ALICE: &str = r#"{"User":{"user_id":"alice"}}"#;
+
+/// `ops-lead` is the only platform admin.
+#[derive(Debug)]
+struct OpsLead;
+
+#[async_trait::async_trait]
+impl PlatformAdminCheck for OpsLead {
+    async fn is_platform_admin(&self, v: &Valence) -> valence::Result<bool> {
+        Ok(v.actor().user_id() == Some("ops-lead"))
+    }
+}
+
+fn user(id: &str) -> Actor {
+    Actor::User { user_id: id.into() }
+}
 
 async fn system_valence() -> Valence {
     let backend: Arc<dyn DatabaseBackend> = Arc::new(
@@ -34,6 +53,7 @@ async fn system_valence() -> Valence {
     Valence::builder()
         .database_router(Arc::new(router))
         .default_backend_key(router_key("default", SQLITE_ENGINE_ID))
+        .extension(Arc::new(PlatformAdminCheckPort::new(Arc::new(OpsLead))))
         .with_actor(Actor::System {
             operation: "iter_read_policy_seed".into(),
         })
@@ -55,7 +75,7 @@ fn pending_run() -> ValenceIterRun {
         None,
         None,
         Utc::now(),
-        "admin".into(),
+        ALICE.into(),
         None,
     )
     .expect("run row")
@@ -82,6 +102,7 @@ async fn seed_iter_rows(system: &Valence) {
         None,
         Utc::now(),
         None,
+        Some(ALICE.into()),
     )
     .expect("batch row");
     ValenceIterBatch::upsert(
@@ -101,6 +122,7 @@ async fn seed_iter_rows(system: &Valence) {
         None,
         Some("execute:internal".into()),
         Utc::now(),
+        Some(ALICE.into()),
     )
     .expect("row error row");
     ValenceIterRowError::upsert(
@@ -139,13 +161,27 @@ async fn visible_rows(v: &Valence) -> (bool, bool, bool) {
 }
 
 #[tokio::test]
-async fn signed_in_operator_reads_iter_rows_happy() {
+async fn initiator_reads_own_iter_rows_happy() {
     let system = system_valence().await;
     seed_iter_rows(&system).await;
-    let operator = system.with_actor(Actor::User {
-        user_id: "operator-1".into(),
-    });
-    assert_eq!(visible_rows(&operator).await, (true, true, true));
+    let alice = system.with_actor(user("alice"));
+    assert_eq!(visible_rows(&alice).await, (true, true, true));
+}
+
+#[tokio::test]
+async fn other_member_cannot_read_iter_rows_sad() {
+    let system = system_valence().await;
+    seed_iter_rows(&system).await;
+    let bob = system.with_actor(user("bob"));
+    assert_eq!(visible_rows(&bob).await, (false, false, false));
+}
+
+#[tokio::test]
+async fn platform_admin_reads_iter_rows_happy() {
+    let system = system_valence().await;
+    seed_iter_rows(&system).await;
+    let admin = system.with_actor(user("ops-lead"));
+    assert_eq!(visible_rows(&admin).await, (true, true, true));
 }
 
 #[tokio::test]
@@ -159,9 +195,7 @@ async fn anonymous_cannot_read_iter_rows_sad() {
 #[tokio::test]
 async fn signed_in_operator_cannot_write_iter_runs_sad() {
     let system = system_valence().await;
-    let operator = system.with_actor(Actor::User {
-        user_id: "operator-1".into(),
-    });
+    let operator = system.with_actor(user("operator-1"));
     let err = ValenceIterRun::upsert(
         "operator-written-run",
         pending_run(),
@@ -175,4 +209,97 @@ async fn signed_in_operator_cannot_write_iter_runs_sad() {
             || err.to_string().to_lowercase().contains("denied"),
         "expected a privacy denial, got: {err}"
     );
+}
+
+#[tokio::test]
+async fn admin_creates_and_cancels_iter_run_happy() {
+    let system = system_valence().await;
+    let admin = system.with_actor(user("ops-lead"));
+    let run_id = IterService::create_run(
+        &admin,
+        "ReadPolicyIter",
+        "widget",
+        IterRunOptions::default(),
+    )
+    .await
+    .expect("a platform admin creates iter runs");
+    let run = ValenceIterRun::get(
+        &run_id,
+        &admin,
+        valence::use_!(r"**Test:** Opens the **iter run** a platform admin just started to check who it records as the initiator. CI and developers running the suite only."),
+    )
+    .await
+    .expect("get run")
+    .expect("admin reads its run");
+    assert_eq!(run.initiated_by(), r#"{"User":{"user_id":"ops-lead"}}"#);
+
+    run.get_mutable(
+        &admin,
+        valence::use_!(r"**Test:** Loads the admin's **iter run** for editing so the suite can cancel it the way the admin console does. CI and developers running the suite only."),
+    )
+    .set_status(ValenceIterRunStatus::Cancelled)
+    .expect("set status")
+    .commit()
+    .await
+    .expect("a platform admin cancels iter runs");
+    let after = ValenceIterRun::get(
+        &run_id,
+        &system,
+        valence::use_!(r"**Test:** Reloads the **iter run** after the admin cancelled it to confirm the new status was saved. CI and developers running the suite only."),
+    )
+    .await
+    .expect("get run")
+    .expect("run still there");
+    assert_eq!(*after.status(), ValenceIterRunStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn member_cannot_create_iter_run_sad() {
+    let system = system_valence().await;
+    let bob = system.with_actor(user("bob"));
+    let err = IterService::create_run(&bob, "ReadPolicyIter", "widget", IterRunOptions::default())
+        .await
+        .expect_err("members must not start iter runs");
+    assert!(matches!(err, valence::Error::Privacy(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn legacy_batch_without_initiator_is_admin_only() {
+    let system = system_valence().await;
+    seed_iter_rows(&system).await;
+    let legacy = ValenceIterBatch::new(
+        RUN_ID.into(),
+        1,
+        ValenceIterBatchStatus::Enqueuing,
+        1,
+        0,
+        0,
+        0,
+        0,
+        None,
+        Utc::now(),
+        None,
+        None,
+    )
+    .expect("batch row");
+    ValenceIterBatch::upsert(
+        "legacy-batch",
+        legacy,
+        &system,
+        valence::use_!(r"**Test:** Seeds an **iter batch** written before batches carried their initiator, to check only admins can open it. CI and developers running the suite only."),
+    )
+    .await
+    .expect("seed legacy batch");
+    let open = |v: Valence| async move {
+        ValenceIterBatch::get(
+            "legacy-batch",
+            &v,
+            valence::use_!(r"**Test:** Opens the legacy **iter batch** as the actor under test to see whether the read policy lets it through. CI and developers running the suite only."),
+        )
+        .await
+        .expect("get batch")
+        .is_some()
+    };
+    assert!(!open(system.with_actor(user("alice"))).await);
+    assert!(open(system.with_actor(user("ops-lead"))).await);
 }

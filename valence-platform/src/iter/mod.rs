@@ -36,13 +36,14 @@
 //! `should_run` / `execute` without hand-rolling Chronon payloads.
 //!
 //! **Prerequisites:** [`dispatch::register_iter_dispatch`] at boot; schema lists the iter type in
-//! `iters: [...]` with `should_run` / `execute` implemented (uf-valence codegen).
+//! `iters: [...]` with `should_run` / `execute` implemented (uf-valence codegen); the caller is
+//! System or a platform admin ([`crate::access`]).
 //!
 //! ```rust,ignore
 //! use valence_platform::iter::run_service::{IterRunOptions, IterService};
 //!
 //! let run_id = IterService::start(
-//!     &valence,
+//!     &ops_lead,
 //!     "MarkProcessedIter",
 //!     "demo_note",
 //!     IterRunOptions::default(),
@@ -50,14 +51,18 @@
 //! .await?;
 //! // Chronon accepted run_now for job valence-iter-orchestrator with {"run_id": run_id}.
 //! assert_ne!(run_id, "");
+//! let run = ValenceIterRun::get(&run_id, &ops_lead, purpose).await?.expect("run");
+//! assert_eq!(run.initiated_by(), r#"{"User":{"user_id":"ops-lead"}}"#);
 //! ```
 //!
-//! **Outcome:** a `pending` [`crate::ValenceIterRun`] row exists and Chronon has accepted
+//! **Outcome:** a `pending` [`crate::ValenceIterRun`] row exists, recording the caller's actor in
+//! `initiated_by`; the caller and platform admins can follow it and Chronon has accepted
 //! `run_now` for `valence-iter-orchestrator`. Row work finishes asynchronously via Boson task
 //! [`boson_setup::VALENCE_ITER_ROW_WORKER_TASK`] (`valence_iter_row_worker`).
 //!
-//! **Failure / next:** empty `iter_name` / `target_table` → validation error; missing Chronon job →
-//! Internal. For a single-row scan, pass
+//! **Failure / next:** empty `iter_name` / `target_table` → validation error; a caller that isn't
+//! System or a platform admin → [`valence::Error::Privacy`]; missing Chronon job → Internal.
+//! For a single-row scan, pass
 //! [`IterRunOptions::target_row_id`](run_service::IterRunOptions::target_row_id). Without Chronon,
 //! the seeded example uses the test harness (see [Examples](#examples)).
 //!

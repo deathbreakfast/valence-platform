@@ -99,6 +99,7 @@ fn schema_meta(
         connections,
         side_effects: Vec::new(),
         iters: Vec::new(),
+        indexes: Vec::new(),
         composite_key: Vec::new(),
         retired_fields: Vec::new(),
         partition_export: None,
@@ -384,10 +385,12 @@ async fn tm_s1_set_null_via_apply_under_update_deny() {
     .await
     .expect("set null despite Update deny");
 
-    let row = QueryCore::get_record_json("tm_s1_child", "c1", &v, valence::use_!(r"**Test:** Fixture row load for `deletion_on_delete` so the suite can assert on_delete cascade, set-null, and restrict outcomes. CI and developers running the suite only."))
+    // The schema has no read policy, so read the stored row: the point is what set-null wrote.
+    let row = backend
+        .get_record("tm_s1_child", "c1")
         .await
         .unwrap()
-        .unwrap();
+        .expect("child row kept");
     assert!(row.get("parent_id").unwrap().is_null());
     assert_eq!(row.get("name").and_then(|x| x.as_str()), Some("keep"));
 }

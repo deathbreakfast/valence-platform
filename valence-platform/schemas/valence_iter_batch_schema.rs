@@ -1,14 +1,14 @@
 // ValenceIterBatch — included from crate root (`mod valence_iter_batch_schema` in lib.rs).
 
 use ::valence::prelude::*;
-use ::valence::privacy_policies::common::{AUTHENTICATED, SYSTEM_ONLY};
+use ::valence::privacy_policies::common::SYSTEM_ONLY;
 
 
 valence_schema! {
     ValenceIterBatch {
         repository: "https://github.com/unified-field-dev/valence-platform",
         table: "valence_iter_batch",
-        version: "0.1.0",
+        version: "0.2.0",
         database: crate::DEFAULT_PLATFORM_STORAGE,
         description: "One page/batch of rows within an iter run",
 
@@ -19,19 +19,19 @@ valence_schema! {
         policies: {
             read: {
                 always_allow: [],
-                allow: [AUTHENTICATED],
+                allow: [SYSTEM_ONLY, crate::access::INITIATED_BY_VIEWER, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
             create: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
             update: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
@@ -95,6 +95,10 @@ valence_schema! {
             },
             completed_at: {
                 r#type: FieldType::DateTime,
+                required: false,
+            },
+            initiated_by: {
+                r#type: FieldType::String,
                 required: false,
             },
         ]

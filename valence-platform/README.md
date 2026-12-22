@@ -11,8 +11,8 @@ the path when a host wires it in. Hosts install Boson queue persistence with
 
 Deletion runs restore the deleting user's Valence from
 `valence_deletion_run.requested_by` before cascade privacy and physical delete.
-Chronon may boot the job as System; orchestrator and step work switch to the
-requester. CascadeDelete authorizes Delete only (Read is optional) and runs
+Chronon boots the job as System, which writes the run and step rows; the step
+workers delete the data as the requester. CascadeDelete authorizes Delete only (Read is optional) and runs
 registered schema `side_effects` Delete hooks after a successful physical delete.
 
 ```toml
@@ -26,7 +26,9 @@ valence-platform = { git = "https://github.com/unified-field-dev/valence-platfor
   cron resync helpers)
 - Start an iter with `IterService::start` (same path on every backend)
 - Cascade delete under the requester actor; budgeted Deferred TTL sweep
-- Depend on generated system models (`ValenceIterRun`, …)
+- Let requesters follow their own deletion and iter runs and platform admins
+  manage all of them (`register_platform_admin_check`)
+- Depend on generated system models (`ValenceDeletionRun`, `ValenceIterRun`, …)
 
 List an iter type in your schema `iters: [...]` and implement `should_run` /
 `execute` on that type using **uf-valence** (codegen submits `IterDescriptor`);
@@ -40,6 +42,7 @@ seeded demos: [examples/README.md](examples/README.md).
 
 | Module | Purpose |
 |--------|---------|
+| `access` | Who can read and manage deletion and iter runs |
 | `iter` | Start and drive table iters |
 | `deletion` | Wire cascade delete and related host helpers |
 | `ttl` | Wire Deferred TTL sweep |

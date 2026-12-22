@@ -4,7 +4,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
-use uuid::Uuid;
 
 use super::dispatch::{
     is_deletion_chronon_registered, run_deletion_retry_now_for_registered_backend,
@@ -283,12 +282,6 @@ pub(crate) fn bare_step_id(step: &ValenceDeletionStep) -> Result<String> {
         .ok_or_else(|| Error::Internal("deletion step row has no id".to_string()))
 }
 
-fn system_valence(v: &Valence) -> Valence {
-    v.with_actor(Actor::System {
-        operation: "valence_deletion_run".to_string(),
-    })
-}
-
 /// Parse `valence_deletion_run.requested_by` (stringified actor JSON or object) into [`Actor`].
 ///
 /// # Errors
@@ -337,118 +330,86 @@ impl DeletionService {
         Ok(boot.with_actor(actor))
     }
 
-    /// Create a new deletion run row and return its id.
+    /// Create a new `queued` deletion run as the caller and return its id.
+    ///
+    /// The caller must be System, a platform admin, or the actor `actor_json` names
+    /// ([`crate::access`]).
     ///
     /// # Errors
     ///
-    /// Backend create failures for `valence_deletion_run`.
+    /// [`Error::Privacy`] when `actor_json` names someone other than a non-admin caller, and
+    /// backend create failures for `valence_deletion_run`.
     pub async fn create_run(
         root_table: &str,
         root_record_id: &str,
         actor_json: Value,
         v: &Valence,
     ) -> Result<String> {
-        let run_id = Uuid::new_v4().to_string();
-        let requested_by = actor_json.to_string();
-        let sys = system_valence(v);
-        let backend = sys.backend_for_table("valence_deletion_run")?;
-        let row = json!({
-            "id": run_id,
-            "root_table": root_table,
-            "root_record_id": root_record_id,
-            "status": "queued",
-            "total_steps": 0,
-            "completed_steps": 0,
-            "failed_steps": 0,
-            "requested_by": requested_by,
-            "requested_at": Utc::now(),
-        });
-        backend
-            .create_record("valence_deletion_run", row)
+        valence::deletion::DeletionService::create_run(root_table, root_record_id, actor_json, v)
             .await
-            .map_err(|e| Error::database(e.to_string()))?;
-        Ok(run_id)
     }
 
-    /// Fetch a run's raw JSON by id, or `None` if it does not exist.
+    /// Fetch a run's raw JSON by id, or `None` if it doesn't exist or the caller can't read it
+    /// (only its requester, platform admins and System can; see [`crate::access`]).
+    ///
+    /// # Errors
+    ///
+    /// Backend or policy evaluation failures.
     pub async fn get_run_json(run_id: &str, v: &Valence) -> Result<Option<Value>> {
-        let sys = system_valence(v);
-        QueryCore::get_record_json(
-            "valence_deletion_run",
-            run_id,
-            &sys,
-            valence::use_!(r"In **Valence platform iter and deletion**, we **load a deletion run's stored JSON** so callers can read that run's status and counters. Operators and services using this API see the result; it is not an end-user page."),
-        )
-        .await
-        .map_err(|e| Error::database(e.to_string()))
+        valence::deletion::DeletionService::get_run_json(run_id, v).await
     }
 
-    /// Merge `patch` into the run row.
+    /// Merge `patch` into the run row. Only System and platform admins may update runs.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for an unknown run, [`Error::Privacy`] when the caller may not
+    /// update it, and backend failures.
     pub async fn merge_run(run_id: &str, patch: Value, v: &Valence) -> Result<()> {
-        let sys = system_valence(v);
-        let backend = sys.backend_for_table("valence_deletion_run")?;
-        backend
-            .merge_record("valence_deletion_run", run_id, patch)
-            .await
-            .map_err(|e| Error::database(e.to_string()))
-            .map(|_| ())
+        valence::deletion::DeletionService::merge_run(run_id, patch, v).await
     }
 
-    /// Runs for a specific root entity (most recent first).
+    /// Runs for a specific root entity that the caller can read (most recent first).
+    ///
+    /// # Errors
+    ///
+    /// Backend or policy evaluation failures.
     pub async fn list_runs_for_record(
         root_table: &str,
         root_record_id: &str,
         v: &Valence,
     ) -> Result<Vec<Value>> {
-        let sys = system_valence(v);
-        QueryCore::new("valence_deletion_run".to_string())
-            .where_string(
-                "root_table".to_string(),
-                StringPredicate::Equals(root_table.to_string()),
-            )
-            .where_string(
-                "root_record_id".to_string(),
-                StringPredicate::Equals(root_record_id.to_string()),
-            )
-            .order_by("requested_at".to_string(), SortDirection::Desc)
-            .limit(50)
-            .execute(&sys, valence::use_!(r"In **Valence platform iter and deletion**, we **list deletion runs for one record** so an operator checking a specific entity's deletion history can see every run tied to it, most recent first. This backs admin tooling; it does not appear on any end-user page."))
+        valence::deletion::DeletionService::list_runs_for_record(root_table, root_record_id, v)
             .await
-            .map_err(|e| Error::database(e.to_string()))
     }
 
-    /// Recent runs for a logical schema (matches `root_table`).
-    pub async fn list_runs_for_schema(schema_table: &str, v: &Valence) -> Result<Vec<Value>> {
-        let sys = system_valence(v);
-        QueryCore::new("valence_deletion_run".to_string())
-            .where_string(
-                "root_table".to_string(),
-                StringPredicate::Equals(schema_table.to_string()),
-            )
-            .order_by("requested_at".to_string(), SortDirection::Desc)
-            .limit(50)
-            .execute(&sys, valence::use_!(r"In **Valence platform iter and deletion**, we **list recent deletion runs for a schema** so an operator can review how that schema's deletion runs have been progressing. This backs admin tooling; it does not appear on any end-user page."))
-            .await
-            .map_err(|e| Error::database(e.to_string()))
-    }
-
-    /// Count in-flight runs requested by the given actor JSON (`requested_by` field).
+    /// Recent runs for a logical schema (matches `root_table`) that the caller can read.
     ///
-    /// Delegates to Valence's own count, which compiles the query for the engine that
-    /// stores the runs.
+    /// # Errors
+    ///
+    /// Backend or policy evaluation failures.
+    pub async fn list_runs_for_schema(schema_table: &str, v: &Valence) -> Result<Vec<Value>> {
+        valence::deletion::DeletionService::list_runs_for_schema(schema_table, v).await
+    }
+
+    /// Count in-flight runs requested by the given actor JSON (`requested_by` field) that the
+    /// caller can read, so a member only ever counts its own.
+    ///
+    /// # Errors
+    ///
+    /// Backend or policy evaluation failures.
     pub async fn count_active_runs_for_requester(requested_by: &str, v: &Valence) -> Result<u64> {
         valence::deletion::DeletionService::count_active_runs_for_requester(requested_by, v).await
     }
 
-    /// Paged listing for admin UI (newest first).
+    /// The newest runs the caller can read: every run for a platform admin, the caller's own
+    /// runs for anyone else.
+    ///
+    /// # Errors
+    ///
+    /// Backend or policy evaluation failures.
     pub async fn list_runs_recent(limit: u32, v: &Valence) -> Result<Vec<Value>> {
-        let sys = system_valence(v);
-        QueryCore::new("valence_deletion_run".to_string())
-            .order_by("requested_at".to_string(), SortDirection::Desc)
-            .limit(limit)
-            .execute(&sys, valence::use_!(r"In **Valence platform iter and deletion**, we **list the most recent deletion runs** so the admin console can show operators what has run and each run's status. Only operators with console access see this list."))
-            .await
-            .map_err(|e| Error::database(e.to_string()))
+        valence::deletion::DeletionService::list_runs_recent(limit, v).await
     }
 
     /// `status = queued` and `requested_at` strictly before `before` (oldest first) — for reconciling
@@ -458,7 +419,6 @@ impl DeletionService {
         limit: u32,
         v: &Valence,
     ) -> Result<Vec<Value>> {
-        let sys = system_valence(v);
         QueryCore::new("valence_deletion_run".to_string())
             .where_string(
                 "status".to_string(),
@@ -470,7 +430,7 @@ impl DeletionService {
             )
             .order_by("requested_at".to_string(), SortDirection::Asc)
             .limit(limit)
-            .execute(&sys, valence::use_!(r"In **Valence platform iter and deletion**, we **find queued runs older than a cutoff** so the reconciler can restart any run whose Chronon run_now never actually started the orchestrator. This is an internal system check, not shown to operators or end users."))
+            .execute(v, valence::use_!(r"In **Valence platform iter and deletion**, we **find queued runs older than a cutoff** so the reconciler can restart any run whose Chronon run_now never actually started the orchestrator. This is an internal system check, not shown to operators or end users."))
             .await
             .map_err(|e| Error::database(e.to_string()))
     }
@@ -480,9 +440,24 @@ impl DeletionService {
     /// Returns `true` if this invocation claimed the run; `false` if another instance already
     /// advanced the row or the run is not `queued`.
     pub async fn try_claim_queued_to_scanning(run_id: &str, v: &Valence) -> Result<bool> {
-        let sys = system_valence(v);
-        let backend = sys.backend_for_table("valence_deletion_run")?;
+        let backend = v.backend_for_table("valence_deletion_run")?;
         if backend.engine_id() == valence::KnownEngines::SURREALDB {
+            // The atomic UPDATE below skips Valence policies, so check them first: the caller
+            // must be able to read and update this run.
+            let Some(stored) = Self::get_run_json(run_id, v).await? else {
+                return Ok(false);
+            };
+            let schema =
+                valence::SchemaRegistry::lookup("valence_deletion_run").ok_or_else(|| {
+                    Error::NotFound("Schema not found: valence_deletion_run".to_string())
+                })?;
+            valence::privacy::PrivacyEvaluator::check_entity_access(
+                schema,
+                valence::PrivacyOperation::Update,
+                &stored,
+                v,
+            )
+            .await?;
             let q = concat!(
                 "UPDATE type::record('valence_deletion_run', $rid) SET ",
                 "status = 'scanning',",
@@ -499,7 +474,7 @@ impl DeletionService {
         }
 
         // SQL / mem: read-then-merge (single-writer tests and sqlite hosts).
-        let Some(j) = Self::get_run_json(run_id, &sys).await? else {
+        let Some(j) = Self::get_run_json(run_id, v).await? else {
             return Ok(false);
         };
         if j.get("status").and_then(|s| s.as_str()) != Some("queued") {
@@ -511,7 +486,7 @@ impl DeletionService {
                 "status": "scanning",
                 "started_at": chrono::Utc::now(),
             }),
-            &sys,
+            v,
         )
         .await?;
         Ok(true)
@@ -572,12 +547,13 @@ impl DeletionService {
     ///
     /// Sets `status = cancelled`, `cancelled_by` (`by` as an actor JSON string, the same shape
     /// as `requested_by`), `cancelled_at` and `cancel_reason`. Steps that already ran stay
-    /// done; the orchestrator and step workers skip the rest. This doesn't check
-    /// permissions: the caller checks the actor may cancel before calling.
+    /// done; the orchestrator and step workers skip the rest. Only System and platform admins
+    /// may cancel ([`crate::access`]).
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] for an unknown run, [`Error::Validation`] when the run has already
+    /// [`Error::NotFound`] for an unknown run or one the caller can't read, [`Error::Privacy`]
+    /// when the caller may read but not cancel it, [`Error::Validation`] when the run has already
     /// finished (only `queued`, `scanning` and `processing` runs can be cancelled), and
     /// backend errors.
     pub async fn cancel_run(
@@ -586,8 +562,7 @@ impl DeletionService {
         reason: Option<String>,
         v: &Valence,
     ) -> Result<CancelOutcome> {
-        let sys = system_valence(v);
-        let run = Self::get_run_json(run_id, &sys)
+        let run = Self::get_run_json(run_id, v)
             .await?
             .ok_or_else(|| Error::NotFound(format!("deletion run {run_id} not found")))?;
         let status = run_status(&run);
@@ -607,7 +582,7 @@ impl DeletionService {
                 "cancelled_at": Utc::now(),
                 "cancel_reason": reason,
             }),
-            &sys,
+            v,
         )
         .await?;
         Ok(CancelOutcome {
@@ -674,8 +649,7 @@ impl DeletionService {
         run_id: &str,
         v: &Valence,
     ) -> Result<Vec<DeletionSchemaSummary>> {
-        let sys = system_valence(v);
-        let mut steps = Self::list_run_steps(run_id, None, &sys).await?;
+        let mut steps = Self::list_run_steps(run_id, None, v).await?;
         steps.sort_by_key(step_plan_order);
         let mut summary: Vec<DeletionSchemaSummary> = Vec::new();
         for step in &steps {
@@ -725,8 +699,7 @@ impl DeletionService {
         run_id: &str,
         v: &Valence,
     ) -> Result<Option<DeletionRunFailure>> {
-        let sys = system_valence(v);
-        let run = Self::get_run_json(run_id, &sys)
+        let run = Self::get_run_json(run_id, v)
             .await?
             .ok_or_else(|| Error::NotFound(format!("deletion run {run_id} not found")))?;
         if run_status(&run) != "failed" {
@@ -772,7 +745,7 @@ impl DeletionService {
             }));
         }
         let mut failed =
-            Self::list_run_steps(run_id, Some(ValenceDeletionStepStatus::Failed), &sys).await?;
+            Self::list_run_steps(run_id, Some(ValenceDeletionStepStatus::Failed), v).await?;
         failed.sort_by_key(step_plan_order);
         let Some(step) = failed.first() else {
             return Ok(None);
@@ -805,7 +778,8 @@ impl DeletionService {
     /// and returns at once, with the run still `processing`. Without Chronon, or when the job
     /// can't be started, the steps run in this call and the run is finished when it returns.
     ///
-    /// This doesn't check permissions: the caller checks the actor may retry before calling.
+    /// Only System and platform admins may retry ([`crate::access`]); without Chronon the
+    /// steps run inline on the caller's handle.
     ///
     /// # Errors
     ///
@@ -837,7 +811,8 @@ impl DeletionService {
     /// steps themselves call
     /// [`run_valence_deletion_retry`](super::orchestrator::run_valence_deletion_retry) next.
     ///
-    /// This doesn't check permissions: the caller checks the actor may retry before calling.
+    /// Only System and platform admins may retry ([`crate::access`]); without Chronon the
+    /// steps run inline on the caller's handle.
     ///
     /// # Errors
     ///
@@ -845,8 +820,7 @@ impl DeletionService {
     /// `failed` or has no failed steps (a Restrict failure never created any), and backend
     /// errors.
     pub async fn requeue_failed_steps(run_id: &str, by: Value, v: &Valence) -> Result<u64> {
-        let sys = system_valence(v);
-        let run = Self::get_run_json(run_id, &sys)
+        let run = Self::get_run_json(run_id, v)
             .await?
             .ok_or_else(|| Error::NotFound(format!("deletion run {run_id} not found")))?;
         let status = run_status(&run);
@@ -856,7 +830,7 @@ impl DeletionService {
             )));
         }
         let failed =
-            Self::list_run_steps(run_id, Some(ValenceDeletionStepStatus::Failed), &sys).await?;
+            Self::list_run_steps(run_id, Some(ValenceDeletionStepStatus::Failed), v).await?;
         if failed.is_empty() {
             return Err(Error::Validation(format!(
                 "deletion run {run_id} has no failed steps to retry"
@@ -866,7 +840,7 @@ impl DeletionService {
         let requeued = failed.len() as u64;
         for step in failed {
             step.get_mutable(
-                &sys,
+                v,
                 valence::use_!(r"In **Valence platform iter and deletion**, we **load the deletion step as a mutable builder** so a failed step can be queued again for a retry. The same actors who can run **Valence platform iter and deletion** use the updated values."),
             )
             .set_status(ValenceDeletionStepStatus::Queued)?
@@ -886,7 +860,7 @@ impl DeletionService {
                 "retried_at": Utc::now(),
                 "completed_at": Value::Null,
             }),
-            &sys,
+            v,
         )
         .await?;
         Ok(requeued)

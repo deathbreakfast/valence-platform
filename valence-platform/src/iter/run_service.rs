@@ -7,36 +7,25 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::{ValenceIterRun, ValenceIterRunStatus};
-use valence::{Actor, Error, Model, Result, Valence};
+use valence::{Error, Model, Result, Valence};
 
 use super::dispatch::run_iter_orchestrator_now_for_registered_backend;
 use super::orchestrator::run_valence_iter_orchestrator_for_tests;
 
-fn default_initiated_by(v: &Valence) -> String {
-    match v.actor() {
-        Actor::User { user_id } => user_id.clone(),
-        Actor::ServiceUser { service_name } => service_name.clone(),
-        Actor::System { operation } => operation.clone(),
-        Actor::Anonymous => "anonymous".to_string(),
-    }
+/// `ValenceIterRun.initiated_by` for the caller: its actor as an externally tagged JSON string,
+/// the same shape as a deletion run's `requested_by`.
+fn default_initiated_by(v: &Valence) -> Result<String> {
+    serde_json::to_string(v.actor()).map_err(|e| Error::Internal(format!("actor to JSON: {e}")))
 }
 
 /// Optional fields for [`IterService::create_run`] / [`IterService::start`].
 #[derive(Debug, Clone, Default)]
 pub struct IterRunOptions {
-    initiated_by: Option<String>,
     target_row_id: Option<String>,
     run_id: Option<String>,
 }
 
 impl IterRunOptions {
-    /// Audit string stored on `ValenceIterRun.initiated_by`.
-    #[must_use]
-    pub fn initiated_by(mut self, value: impl Into<String>) -> Self {
-        self.initiated_by = Some(value.into());
-        self
-    }
-
     /// When set, the orchestrator scans this row only.
     #[must_use]
     pub fn target_row_id(mut self, value: impl Into<String>) -> Self {
@@ -56,14 +45,17 @@ impl IterRunOptions {
 pub struct IterService;
 
 impl IterService {
-    /// Insert a `pending` iter run and return its id. Does not start the orchestrator.
+    /// Insert a `pending` iter run as the caller and return its id. Does not start the
+    /// orchestrator. `initiated_by` records the caller's actor; only System and platform admins
+    /// may create runs ([`crate::access`]).
     ///
     /// Prefer [`Self::start`] when Chronon is registered. Use this when you need the row before
     /// `run_now`.
     ///
     /// # Errors
     ///
-    /// Empty `iter_name` / `target_table`, or Valence persist errors.
+    /// Empty `iter_name` / `target_table`, [`Error::Privacy`] when the caller isn't System or a
+    /// platform admin, or Valence persist errors.
     pub async fn create_run(
         v: &Valence,
         iter_name: &str,
@@ -78,7 +70,7 @@ impl IterService {
         }
 
         let run_id = opts.run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let initiated_by = opts.initiated_by.unwrap_or_else(|| default_initiated_by(v));
+        let initiated_by = default_initiated_by(v)?;
 
         let run = ValenceIterRun::new(
             iter_name.to_string(),

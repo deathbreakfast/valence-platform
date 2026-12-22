@@ -31,7 +31,8 @@ pub enum ValenceDeletionOrchestratorStepDispatch {
     InlineWorker,
 }
 
-/// Enqueue one step job. `attempt` tells a retry's job apart from the step's first one, which
+/// Enqueue one step job under `valence`'s actor, the job's own (System in production), so the
+/// worker starts with the same access as the orchestrator. `attempt` tells a retry's job apart from the step's first one, which
 /// Boson would otherwise drop as a duplicate of the `{run_id}:{step_id}` idempotency key.
 async fn enqueue_step_job(
     valence: &Valence,
@@ -196,10 +197,8 @@ async fn run_valence_deletion_orchestrator_impl(
 /// Merge `failed` onto a run this orchestrator had started (`scanning` or `processing`).
 /// A run still `queued` was never claimed here, and a terminal run is left as it is.
 async fn mark_run_failed(boot_valence: &Valence, run_id: &str, error: &anyhow::Error) {
-    let sys = boot_valence.with_actor(valence::Actor::System {
-        operation: "valence_deletion_orchestrator".into(),
-    });
-    let status = match DeletionService::get_run_json(run_id, &sys).await {
+    let sys = boot_valence;
+    let status = match DeletionService::get_run_json(run_id, sys).await {
         Ok(Some(run)) => run
             .get("status")
             .and_then(|s| s.as_str())
@@ -218,7 +217,7 @@ async fn mark_run_failed(boot_valence: &Valence, run_id: &str, error: &anyhow::E
         "error_message": format!("orchestrator failed: {error}"),
         "completed_at": Utc::now(),
     });
-    if let Err(e) = DeletionService::merge_run(run_id, patch, &sys).await {
+    if let Err(e) = DeletionService::merge_run(run_id, patch, sys).await {
         log::warn!("deletion run {run_id}: could not mark failed: {e}");
     }
 }
@@ -252,10 +251,10 @@ async fn orchestrate(
             return Err(anyhow!("requester actor restore failed: {e}"));
         }
     };
-    // Step/run row policies are SYSTEM_ONLY — keep persistence on boot/system.
-    let sys = boot_valence.with_actor(valence::Actor::System {
-        operation: "valence_deletion_orchestrator".into(),
-    });
+    // Run and step rows are written on the job's own handle: System for the Chronon job and
+    // the TTL sweep, or a platform admin driving an inline run. The requester handle only
+    // computes the DAG here; step workers restore it for the physical delete.
+    let sys = boot_valence.clone();
 
     let run_j = DeletionService::get_run_json(&run_id, &sys)
         .await?
@@ -270,6 +269,11 @@ async fn orchestrate(
         .and_then(|v| v.as_str())
         .context("root_record_id missing")?
         .to_string();
+    // Copied onto every step so the step follows the run's read access.
+    let requested_by = run_j
+        .get("requested_by")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
 
     let dag = DeletionDag::compute(&root_table, &root_record_id, &valence)
         .await
@@ -366,6 +370,7 @@ async fn orchestrate(
                     None,
                     None,
                     None,
+                    requested_by.clone(),
                 )
                 .map_err(|e| anyhow!("{}", e))?;
                 ValenceDeletionStep::upsert(&step_id, row, &sys, valence::use_!(r"When **Valence platform iter and deletion** needs to persist work, we **save Valence Deletion Step** so the next step in that feature can continue with the latest values. People and services allowed for **Valence platform iter and deletion** use this data for that workflow—not as a general export of unrelated personal fields."))
@@ -374,10 +379,10 @@ async fn orchestrate(
 
                 match dispatch {
                     ValenceDeletionOrchestratorStepDispatch::BosonQueue => {
-                        enqueue_step_job(&valence, &run_id, &step_id, None).await?;
+                        enqueue_step_job(&sys, &run_id, &step_id, None).await?;
                     }
                     ValenceDeletionOrchestratorStepDispatch::InlineWorker => {
-                        run_valence_deletion_step_worker(valence.clone(), run_id.clone(), step_id)
+                        run_valence_deletion_step_worker(sys.clone(), run_id.clone(), step_id)
                             .await?;
                     }
                 }
@@ -428,9 +433,7 @@ async fn retry_queued_steps(
     run_id: String,
     dispatch: ValenceDeletionOrchestratorStepDispatch,
 ) -> anyhow::Result<()> {
-    let sys = boot_valence.with_actor(valence::Actor::System {
-        operation: "valence_deletion_orchestrator".into(),
-    });
+    let sys = boot_valence.clone();
     let run = DeletionService::get_run_json(&run_id, &sys)
         .await?
         .context("deletion run not found")?;
@@ -439,7 +442,9 @@ async fn retry_queued_steps(
         Some("cancelled") => return mark_remaining_queued_skipped(&sys, &run_id).await,
         _ => return Ok(()),
     }
-    let valence = DeletionService::requester_valence_from_run(&run_id, &boot_valence)
+    // Fail early, before any step is enqueued, when the requester can't be restored; each
+    // step worker restores it again for its physical delete.
+    DeletionService::requester_valence_from_run(&run_id, &boot_valence)
         .await
         .map_err(|e| anyhow!("requester actor restore failed: {e}"))?;
     // The same retry keeps the same idempotency keys if Chronon runs this job twice.
@@ -469,7 +474,7 @@ async fn retry_queued_steps(
             let step_id = bare_step_id(step)?;
             match dispatch {
                 ValenceDeletionOrchestratorStepDispatch::BosonQueue => {
-                    enqueue_step_job(&valence, &run_id, &step_id, Some(&attempt)).await?;
+                    enqueue_step_job(&sys, &run_id, &step_id, Some(&attempt)).await?;
                 }
                 ValenceDeletionOrchestratorStepDispatch::InlineWorker => {
                     run_valence_deletion_step_worker(boot_valence.clone(), run_id.clone(), step_id)

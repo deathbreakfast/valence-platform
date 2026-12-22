@@ -13,7 +13,6 @@ use anyhow::{anyhow, Context};
 use chrono::Utc;
 use valence::deletion::apply_deletion_node;
 use valence::deletion::dag::{DeletionAction, DeletionNode};
-use valence::Actor;
 use valence::Model;
 
 async fn bump_run_counter(
@@ -76,14 +75,19 @@ pub async fn run_valence_deletion_step_worker(
     let requester = DeletionService::requester_valence_from_run(&run_id, &boot_valence)
         .await
         .map_err(|e| anyhow!("requester actor restore failed: {e}"))?;
-    let sys = boot_valence.with_actor(Actor::System {
-        operation: "valence_deletion_step_worker".into(),
-    });
+    // Step, error and run rows are written on the worker's own handle: System when the
+    // orchestrator enqueued it, or the platform admin driving an inline run. Only the physical
+    // delete below runs as the requester.
+    let sys = boot_valence;
 
     let run_j = match DeletionService::get_run_json(&run_id, &sys).await? {
         Some(j) => j,
         None => return Ok(()),
     };
+    let requested_by = run_j
+        .get("requested_by")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     if run_j.get("status").and_then(|s| s.as_str()) == Some("cancelled") {
         let skip = ValenceDeletionStepMutable::get(
             &step_id,
@@ -128,6 +132,7 @@ pub async fn run_valence_deletion_step_worker(
                 rid.to_string(),
                 msg.clone(),
                 Utc::now(),
+                requested_by.clone(),
             )
             .map_err(|e2| anyhow!("{}", e2))?;
             ValenceDeletionError::create(err, &sys, valence::use_!(r"When **Valence platform iter and deletion** needs to persist work, we **save Valence Deletion Error** so the next step in that feature can continue with the latest values. People and services allowed for **Valence platform iter and deletion** use this data for that workflow—not as a general export of unrelated personal fields."))
@@ -164,6 +169,7 @@ pub async fn run_valence_deletion_step_worker(
             rid.to_string(),
             msg.clone(),
             Utc::now(),
+            requested_by.clone(),
         )
         .map_err(|e2| anyhow!("{}", e2))?;
         ValenceDeletionError::create(err, &sys, valence::use_!(r"When **Valence platform iter and deletion** needs to persist work, we **save Valence Deletion Error** so the next step in that feature can continue with the latest values. People and services allowed for **Valence platform iter and deletion** use this data for that workflow—not as a general export of unrelated personal fields."))

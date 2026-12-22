@@ -8,7 +8,7 @@ valence_schema! {
     ValenceDeletionStep {
         repository: "https://github.com/unified-field-dev/valence-platform",
         table: "valence_deletion_step",
-        version: "0.2.0",
+        version: "0.3.0",
         database: crate::DEFAULT_PLATFORM_STORAGE,
         description: "One deletion DAG node (one record to process in a run)",
 
@@ -19,19 +19,19 @@ valence_schema! {
         policies: {
             read: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::REQUESTED_BY_VIEWER, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
             create: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
             update: {
                 always_allow: [],
-                allow: [SYSTEM_ONLY],
+                allow: [SYSTEM_ONLY, crate::access::PLATFORM_ADMIN],
                 block: [],
                 always_block: [],
             },
@@ -104,6 +104,10 @@ valence_schema! {
             },
             completed_at: {
                 r#type: FieldType::DateTime,
+                required: false,
+            },
+            requested_by: {
+                r#type: FieldType::String,
                 required: false,
             },
         ]

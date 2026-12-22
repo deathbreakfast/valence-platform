@@ -19,9 +19,7 @@ async fn tm1_seeded_iter_updates_counts_and_marker_happy() {
         &v,
         DEMO_ITER,
         DEMO_TABLE,
-        IterRunOptions::default()
-            .initiated_by("test")
-            .run_id("tm1-run"),
+        IterRunOptions::default().run_id("tm1-run"),
     )
     .await
     .expect("run");
@@ -41,9 +39,7 @@ async fn tm2_missing_iter_descriptor_fails_closed_sad() {
         &v,
         "NoSuchIter",
         DEMO_TABLE,
-        IterRunOptions::default()
-            .initiated_by("test")
-            .run_id("tm2-missing-iter"),
+        IterRunOptions::default().run_id("tm2-missing-iter"),
     )
     .await
     .expect("create pending run");

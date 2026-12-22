@@ -176,9 +176,7 @@ async fn main() -> anyhow::Result<()> {
         &valence,
         DEMO_ITER,
         DEMO_TABLE,
-        IterRunOptions::default()
-            .initiated_by("example")
-            .run_id("sqlite-example"),
+        IterRunOptions::default().run_id("sqlite-example"),
     )
     .await?;
     assert_demo_outcomes(&valence, &completed).await?;

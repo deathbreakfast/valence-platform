@@ -73,6 +73,7 @@ fn schema_meta(name: &'static str, delete_system_only: bool) -> &'static SchemaM
         connections: Vec::new(),
         side_effects: Vec::new(),
         iters: Vec::new(),
+        indexes: Vec::new(),
         composite_key: Vec::new(),
         retired_fields: Vec::new(),
         partition_export: None,
@@ -160,6 +161,7 @@ async fn seed_step(boot: &Valence, run_id: &str, step: StepFixture<'_>) -> Strin
         ITEM.to_string(),
         step.error.map(str::to_string),
         step.failure_kind,
+        None,
         None,
         None,
     )

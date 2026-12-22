@@ -89,6 +89,7 @@ fn schema_meta(name: &'static str, connections: Vec<SchemaConnection>) -> &'stat
         connections,
         side_effects: Vec::new(),
         iters: Vec::new(),
+        indexes: Vec::new(),
         composite_key: Vec::new(),
         retired_fields: Vec::new(),
         partition_export: None,
@@ -330,6 +331,7 @@ async fn seed_failed_step(boot: &Valence, run_id: &str, table: &str, record_id: 
         "bq_root".to_string(),
         Some("Database error: database is locked".to_string()),
         Some(ValenceDeletionStepFailureKind::BackendError),
+        None,
         None,
         None,
     )
