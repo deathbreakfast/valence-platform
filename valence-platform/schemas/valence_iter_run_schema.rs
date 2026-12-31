@@ -112,6 +112,14 @@ valence_schema! {
                 r#type: FieldType::String,
                 required: false,
             },
+            cancelled_by: {
+                r#type: FieldType::String,
+                required: false,
+            },
+            cancelled_at: {
+                r#type: FieldType::DateTime,
+                required: false,
+            },
         ]
     }
 }

@@ -77,6 +77,8 @@ fn pending_run() -> ValenceIterRun {
         Utc::now(),
         ALICE.into(),
         None,
+        None,
+        None,
     )
     .expect("run row")
 }
@@ -302,4 +304,63 @@ async fn legacy_batch_without_initiator_is_admin_only() {
     };
     assert!(!open(system.with_actor(user("alice"))).await);
     assert!(open(system.with_actor(user("ops-lead"))).await);
+}
+
+#[tokio::test]
+async fn platform_admin_cancels_run_and_cancelled_by_is_recorded_happy() {
+    let system = system_valence().await;
+    seed_iter_rows(&system).await;
+    let admin = system.with_actor(user("ops-lead"));
+    let by = serde_json::to_value(user("ops-lead")).expect("actor json");
+    let outcome = IterService::cancel_run(RUN_ID, by.clone(), &admin)
+        .await
+        .expect("cancel");
+    assert_eq!(outcome.remaining_rows, 0);
+    let run = ValenceIterRun::get(
+        RUN_ID,
+        &system,
+        valence::use_!(r"**Test:** Reloads the fixture **iter run** to check what a cancel recorded. CI and developers running the suite only."),
+    )
+    .await
+    .expect("get")
+    .expect("run");
+    assert_eq!(*run.status(), ValenceIterRunStatus::Cancelled);
+    assert_eq!(run.cancelled_by(), Some(&by.to_string()));
+    assert!(run.cancelled_at().is_some());
+}
+
+#[tokio::test]
+async fn cancelling_a_finished_run_is_refused_sad() {
+    let system = system_valence().await;
+    seed_iter_rows(&system).await;
+    let admin = system.with_actor(user("ops-lead"));
+    let by = serde_json::to_value(user("ops-lead")).expect("actor json");
+    IterService::cancel_run(RUN_ID, by.clone(), &admin)
+        .await
+        .expect("first cancel");
+    let err = IterService::cancel_run(RUN_ID, by, &admin)
+        .await
+        .expect_err("second cancel");
+    assert!(matches!(err, valence::Error::Validation(_)), "{err}");
+}
+
+#[tokio::test]
+async fn cancelling_an_unknown_run_is_not_found_sad() {
+    let system = system_valence().await;
+    let admin = system.with_actor(user("ops-lead"));
+    let err = IterService::cancel_run("nope", serde_json::json!("x"), &admin)
+        .await
+        .expect_err("cancel");
+    assert!(matches!(err, valence::Error::NotFound(_)), "{err}");
+}
+
+#[tokio::test]
+async fn initiator_who_is_not_an_admin_cannot_cancel_sad() {
+    let system = system_valence().await;
+    seed_iter_rows(&system).await;
+    let alice = system.with_actor(user("alice"));
+    let err = IterService::cancel_run(RUN_ID, serde_json::json!("alice"), &alice)
+        .await
+        .expect_err("cancel");
+    assert!(matches!(err, valence::Error::Privacy(_)), "{err}");
 }
