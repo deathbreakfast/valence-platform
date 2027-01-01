@@ -157,3 +157,8 @@ chronon-core = { git = "https://github.com/unified-field-dev/chronon", branch = 
 chronon-executor = { git = "https://github.com/unified-field-dev/chronon", branch = "main" }
 chronon-scheduler = { git = "https://github.com/unified-field-dev/chronon", branch = "main" }
 chronon-telemetry = { git = "https://github.com/unified-field-dev/chronon", branch = "main" }
+
+# boson-coordinator's unified-field-dev main doesn't build against boson main yet. Build
+# against the branch that has the fix until it lands there, then drop this section.
+[patch."https://github.com/unified-field-dev/boson-coordinator"]
+boson-coordinator = { git = "https://github.com/deathbreakfast/boson-coordinator", branch = "feat/usability-pass-one" }

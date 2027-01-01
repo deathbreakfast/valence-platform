@@ -109,6 +109,7 @@ async fn tm_a2_restored_user_sees_system_only_delete_deny() {
         connections: Vec::new(),
         side_effects: Vec::new(),
         iters: Vec::new(),
+        indexes: Vec::new(),
         composite_key: Vec::new(),
         retired_fields: Vec::new(),
         partition_export: None,

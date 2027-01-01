@@ -89,6 +89,7 @@ fn schema_meta(name: &'static str, connections: Vec<SchemaConnection>) -> &'stat
         connections,
         side_effects: Vec::new(),
         iters: Vec::new(),
+        indexes: Vec::new(),
         composite_key: Vec::new(),
         retired_fields: Vec::new(),
         partition_export: None,
