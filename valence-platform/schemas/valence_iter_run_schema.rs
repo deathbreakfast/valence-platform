@@ -10,7 +10,7 @@ valence_schema! {
     ValenceIterRun {
         repository: "https://github.com/unified-field-dev/valence-platform",
         table: "valence_iter_run",
-        version: "0.1.0",
+        version: "0.1.1",
         database: crate::DEFAULT_PLATFORM_STORAGE,
         description: "Tracks a single execution of a ValenceIter across a table",
 
@@ -110,6 +110,14 @@ valence_schema! {
             },
             target_row_id: {
                 r#type: FieldType::String,
+                required: false,
+            },
+            cancelled_by: {
+                r#type: FieldType::String,
+                required: false,
+            },
+            cancelled_at: {
+                r#type: FieldType::DateTime,
                 required: false,
             },
         ]

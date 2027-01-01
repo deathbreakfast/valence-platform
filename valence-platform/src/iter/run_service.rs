@@ -6,7 +6,8 @@
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::{ValenceIterRun, ValenceIterRunStatus};
+use crate::{ValenceIterRun, ValenceIterRunMutable, ValenceIterRunStatus};
+use serde_json::Value;
 use valence::{Error, Model, Result, Valence};
 
 use super::dispatch::run_iter_orchestrator_now_for_registered_backend;
@@ -39,6 +40,22 @@ impl IterRunOptions {
         self.run_id = Some(value.into());
         self
     }
+}
+
+/// Run statuses [`IterService::cancel_run`] may stop.
+const CANCELLABLE_STATUSES: [ValenceIterRunStatus; 3] = [
+    ValenceIterRunStatus::Pending,
+    ValenceIterRunStatus::Scanning,
+    ValenceIterRunStatus::Processing,
+];
+
+/// What [`IterService::cancel_run`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IterCancelOutcome {
+    /// Rows already processed, skipped or failed when the run was cancelled. Those changes stay.
+    pub done_rows: i64,
+    /// Rows that had not been handled yet; they are left alone.
+    pub remaining_rows: i64,
 }
 
 /// Helpers for starting Valence Iter runs.
@@ -87,6 +104,8 @@ impl IterService {
             Utc::now(),
             initiated_by,
             opts.target_row_id,
+            None,
+            None,
         )?;
         ValenceIterRun::upsert(&run_id, run, v, valence::use_!(r"When **Valence platform iter and deletion** needs to persist work, we **save Valence Iter Run** so the next step in that feature can continue with the latest values. People and services allowed for **Valence platform iter and deletion** use this data for that workflow—not as a general export of unrelated personal fields.")).await?;
         Ok(run_id)
@@ -174,5 +193,47 @@ impl IterService {
         ValenceIterRun::get(&run_id, v, valence::use_!(r"In **Valence platform iter and deletion**, we **load Valence Iter Run** so the application can decide what to do next in this workflow. The result is used by **Valence platform iter and deletion** logic—not necessarily displayed on a page unless that feature’s UI shows it."))
             .await?
             .ok_or_else(|| Error::NotFound(format!("iter run {run_id} disappeared")))
+    }
+
+    /// Cancel a run that hasn't finished, recording who stopped it and when.
+    ///
+    /// Sets `status = cancelled`, `cancelled_by` (`by` as an actor JSON string, the same shape
+    /// as `initiated_by`) and `cancelled_at`. Rows already handled stay as they are; the
+    /// orchestrator and row workers skip the rest. The write runs as the caller, so only System
+    /// and platform admins may cancel ([`crate::access`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for an unknown run or one the caller can't read, [`Error::Privacy`]
+    /// when the caller may read but not cancel it, [`Error::Validation`] when the run has already
+    /// finished (only `pending`, `scanning` and `processing` runs can be cancelled), and backend
+    /// errors.
+    pub async fn cancel_run(run_id: &str, by: Value, v: &Valence) -> Result<IterCancelOutcome> {
+        let run = ValenceIterRun::get(run_id, v, valence::use_!(r"In **Valence platform iter and deletion**, we **load Valence Iter Run** so the application can decide what to do next in this workflow. The result is used by **Valence platform iter and deletion** logic—not necessarily displayed on a page unless that feature’s UI shows it."))
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("iter run {run_id} not found")))?;
+        if !CANCELLABLE_STATUSES.contains(run.status()) {
+            return Err(Error::Validation(format!(
+                "iter run {run_id} is {}; only pending, scanning or processing runs can be cancelled",
+                run.status()
+            )));
+        }
+        let done_rows = *run.processed_rows() + *run.skipped_rows() + *run.failed_rows();
+        let remaining_rows = (*run.total_rows() - done_rows).max(0);
+        ValenceIterRunMutable::get(
+            run_id,
+            v,
+            valence::use_!(r"In **Valence platform iter and deletion**, we **load the iter run as a mutable builder** so it can be marked cancelled with who stopped it. Callers allowed for **Valence platform iter and deletion** use the updated data."),
+        )
+        .await?
+        .set_status(ValenceIterRunStatus::Cancelled)?
+        .set_cancelled_by(by.to_string())?
+        .set_cancelled_at(Utc::now())?
+        .commit()
+        .await?;
+        Ok(IterCancelOutcome {
+            done_rows,
+            remaining_rows,
+        })
     }
 }
